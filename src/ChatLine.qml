@@ -136,11 +136,25 @@ Item {
                 }
             }
         }
+        if (trimmed.indexOf("📅 ") === 0) {
+            const lines = trimmed.split("\n")
+            const name = lines[0].slice(3).trim()
+            const desc = lines.slice(1).join("\n").trim()
+            if (name !== "")
+                return {type: "event", name: name, description: desc, responses: {}, legacy: true}
+        }
+        if (trimmed.indexOf("💳 ") === 0) {
+            const title = trimmed.slice(3).trim()
+            return {type: "pix", title: title || qsTr("Payment")}
+        }
         return null
     }
     readonly property bool hasWaCard: waCard !== null
     readonly property bool isRevokedCard: hasWaCard && waCard.type === "revoked"
-    readonly property bool isPassiveCard: hasWaCard && (waCard.type === "revoked" || waCard.type === "view_once")
+    readonly property bool isPassiveCard: hasWaCard
+        && (waCard.type === "revoked" || waCard.type === "view_once"
+            || waCard.type === "live_location_phone" || waCard.type === "phone_only"
+            || waCard.type === "waiting" || waCard.type === "unsupported")
     // ZapFast jumbo emoji rule: 1 to 3 emojis alone render at 2.4x body size (35px).
     readonly property int emojiOnlyCount: (kind === "text" && sticker === "" && !hasWaCard && xhtml === "")
         ? backend.emojiOnlyCount(body) : 0
@@ -267,7 +281,9 @@ Item {
                            : line.isMediaVisual ? 320 : 420)
                         : line.hasWaCard
                         ? (line.waCard.type === "revoked" ? 236
-                           : line.waCard.type === "view_once" ? 304
+                           : (line.waCard.type === "view_once" || line.waCard.type === "live_location_phone"
+                              || line.waCard.type === "phone_only" || line.waCard.type === "waiting"
+                              || line.waCard.type === "unsupported" || line.waCard.type === "pix") ? 316
                            : line.waCard.type === "contact" ? 296 : 324)
                         : line.sticker !== "" ? Math.max(stickerLoader.Layout.preferredWidth,
                                                          (reactionLoader.item ? reactionLoader.item.implicitWidth + 8 : 0) + Math.ceil(stampRow.implicitWidth) + 2) + 28
@@ -565,20 +581,27 @@ Item {
                         }
                     }
 
-                    // View-once media placeholder (ZapFast style: WhatsApp keeps
-                    // view-once media exclusively on the primary phone).
+                    // View-once media placeholder (ZapFast style: circular badge with
+                    // smartphone icon, bold title, and muted privacy note).
                     RowLayout {
                         visible: cardType === "view_once"
                         Layout.fillWidth: true
-                        spacing: 10
+                        spacing: 12
 
-                        AppIcon {
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 2
-                            implicitWidth: 20
-                            implicitHeight: 20
-                            name: "view-once"
-                            color: line.ui.accent
+                        Rectangle {
+                            Layout.alignment: Qt.AlignVCenter
+                            implicitWidth: 42
+                            implicitHeight: 42
+                            radius: 21
+                            color: Qt.alpha(line.ui.accent, 0.16)
+
+                            AppIcon {
+                                anchors.centerIn: parent
+                                implicitWidth: 20
+                                implicitHeight: 20
+                                name: "smartphone"
+                                color: line.ui.accent
+                            }
                         }
                         ColumnLayout {
                             Layout.fillWidth: true
@@ -605,6 +628,616 @@ Item {
                                 color: line.ui.muted
                                 font.pixelSize: 12
                                 wrapMode: Text.Wrap
+                            }
+                        }
+                    }
+
+                    // Masked live-location / phone-only / waiting / unsupported placeholders.
+                    RowLayout {
+                        visible: cardType === "live_location_phone" || cardType === "phone_only"
+                                 || cardType === "waiting" || cardType === "unsupported"
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        Rectangle {
+                            Layout.alignment: Qt.AlignVCenter
+                            implicitWidth: 42
+                            implicitHeight: 42
+                            radius: 21
+                            color: Qt.alpha(cardType === "live_location_phone" || cardType === "unsupported"
+                                            ? line.ui.accent : line.ui.muted, 0.16)
+
+                            AppIcon {
+                                anchors.centerIn: parent
+                                implicitWidth: 20
+                                implicitHeight: 20
+                                name: cardType === "live_location_phone" ? "pin"
+                                    : cardType === "waiting" ? "clock"
+                                    : cardType === "unsupported" ? "alert-circle" : "smartphone"
+                                color: (cardType === "live_location_phone" || cardType === "unsupported")
+                                       ? line.ui.accent : line.ui.muted
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Label {
+                                Layout.fillWidth: true
+                                text: cardType === "live_location_phone" ? qsTr("Live location")
+                                    : cardType === "waiting" ? qsTr("Waiting for this message")
+                                    : cardType === "unsupported" ? qsTr("Unsupported message")
+                                    : qsTr("Phone-only message")
+                                color: line.ui.foreground
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                                wrapMode: Text.Wrap
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: cardType === "live_location_phone"
+                                      ? qsTr("Open WhatsApp on your phone to follow it.")
+                                      : cardType === "waiting"
+                                      ? qsTr("Open WhatsApp on your phone to receive it.")
+                                      : cardType === "unsupported"
+                                      ? qsTr("Open WhatsApp on your phone to view it.")
+                                      : qsTr("This message can only be seen on your phone.")
+                                color: line.ui.muted
+                                font.pixelSize: 12
+                                wrapMode: Text.Wrap
+                            }
+                        }
+                    }
+
+                    // Pix / Payment request card
+                    ColumnLayout {
+                        id: pixCardCol
+                        visible: cardType === "pix"
+                        Layout.fillWidth: true
+                        spacing: 8
+                        property bool pixCopied: false
+                        Timer {
+                            id: pixCopyTimer
+                            interval: 1800
+                            onTriggered: pixCardCol.pixCopied = false
+                        }
+
+                        function pixEmvTlv(id, val) {
+                            const len = String(val.length)
+                            return id + (len.length < 2 ? "0" + len : len) + val
+                        }
+                        function pixSanitizeAscii(str, maxLen) {
+                            if (!str) return ""
+                            const stripped = str.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+                                                .replace(/[^\x20-\x7E]/g, "").replace(/\s+/g, " ").trim()
+                            return stripped.slice(0, maxLen).trim()
+                        }
+                        function pixCrc16(str) {
+                            let crc = 0xFFFF
+                            for (let i = 0; i < str.length; ++i) {
+                                crc ^= (str.charCodeAt(i) & 0xFF) << 8
+                                for (let b = 0; b < 8; ++b)
+                                    crc = (crc & 0x8000) ? (((crc << 1) ^ 0x1021) & 0xFFFF) : ((crc << 1) & 0xFFFF)
+                            }
+                            return ("0000" + crc.toString(16).toUpperCase()).slice(-4)
+                        }
+                        function buildPixBrCode(key, merchant, amountLabel, txid) {
+                            const k = (key || "").trim()
+                            if (k === "")
+                                return ""
+                            const acct = pixEmvTlv("26", pixEmvTlv("00", "BR.GOV.BCB.PIX") + pixEmvTlv("01", k))
+                            const merch = pixSanitizeAscii(merchant, 25) || "PIX"
+                            const cleanTx = (txid || "").replace(/[^A-Za-z0-9]/g, "").slice(0, 25) || "***"
+                            let amtDec = ""
+                            if (amountLabel) {
+                                const m = String(amountLabel).match(/R\$\s*([\d.]+),(\d{2})/)
+                                if (m)
+                                    amtDec = m[1].replace(/\./g, "") + "." + m[2]
+                            }
+                            let p = pixEmvTlv("00", "01") + acct + pixEmvTlv("52", "0000") + pixEmvTlv("53", "986")
+                            if (amtDec !== "")
+                                p += pixEmvTlv("54", amtDec)
+                            p += pixEmvTlv("58", "BR")
+                               + pixEmvTlv("59", merch)
+                               + pixEmvTlv("60", "SAO PAULO")
+                               + pixEmvTlv("62", pixEmvTlv("05", cleanTx))
+                               + "6304"
+                            return p + pixCrc16(p)
+                        }
+
+                        readonly property string pixQrPayload: {
+                            if (cardType !== "pix")
+                                return ""
+                            if (card.qr && card.qr !== "")
+                                return card.qr
+                            if (card.key && card.key !== "")
+                                return buildPixBrCode(card.key, card.merchant, card.amount, card.txid)
+                            return ""
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            Rectangle {
+                                Layout.alignment: Qt.AlignVCenter
+                                implicitWidth: 42
+                                implicitHeight: 42
+                                radius: 21
+                                color: Qt.alpha(line.ui.accent, 0.16)
+
+                                AppIcon {
+                                    anchors.centerIn: parent
+                                    implicitWidth: 20
+                                    implicitHeight: 20
+                                    name: "alert-circle"
+                                    color: line.ui.accent
+                                }
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: card.title || qsTr("Pix request")
+                                    color: line.ui.foreground
+                                    font.pixelSize: 14
+                                    font.weight: Font.DemiBold
+                                    wrapMode: Text.Wrap
+                                }
+                                Label {
+                                    visible: !!(card.amount && card.amount !== "")
+                                    Layout.fillWidth: true
+                                    text: card.amount || ""
+                                    color: line.ui.accent
+                                    font.pixelSize: 15
+                                    font.weight: Font.Bold
+                                }
+                                Label {
+                                    visible: !!(card.merchant && card.merchant !== "")
+                                    Layout.fillWidth: true
+                                    text: card.merchant || ""
+                                    color: line.ui.foreground
+                                    font.pixelSize: 12
+                                    wrapMode: Text.Wrap
+                                }
+                                Label {
+                                    visible: !!(card.note && card.note !== "")
+                                    Layout.fillWidth: true
+                                    text: card.note || ""
+                                    color: line.ui.foreground
+                                    font.pixelSize: 13
+                                    wrapMode: Text.Wrap
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: qsTr("Open WhatsApp on your phone to view or pay.")
+                                    color: line.ui.muted
+                                    font.pixelSize: 12
+                                    wrapMode: Text.Wrap
+                                }
+                            }
+                        }
+
+                        Flow {
+                            visible: !!(card.key && card.key !== "") || pixCardCol.pixQrPayload !== ""
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Rectangle {
+                                id: copyPixBtn
+                                visible: !!(card.key && card.key !== "")
+                                implicitWidth: copyPixRow.implicitWidth + 20
+                                implicitHeight: 30
+                                radius: 15
+                                readonly property bool lit: line.pointerOver(copyPixBtn)
+                                color: pixCardCol.pixCopied
+                                       ? Qt.alpha(line.ui.accent, 0.28)
+                                       : Qt.alpha(line.ui.accent, lit ? 0.26 : 0.16)
+                                border.color: Qt.alpha(line.ui.accent, lit || pixCardCol.pixCopied ? 0.9 : 0.45)
+                                border.width: 1
+                                RowLayout {
+                                    id: copyPixRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    AppIcon {
+                                        implicitWidth: 13
+                                        implicitHeight: 13
+                                        name: pixCardCol.pixCopied ? "check" : "copy"
+                                        color: line.ui.accent
+                                    }
+                                    Label {
+                                        text: pixCardCol.pixCopied ? qsTr("Copied!") : qsTr("Copy Pix key")
+                                        color: line.ui.accent
+                                        font.pixelSize: 12
+                                        font.weight: Font.Medium
+                                    }
+                                }
+                                TapHandler {
+                                    onTapped: {
+                                        backend.copyText(card.key || "")
+                                        pixCardCol.pixCopied = true
+                                        pixCopyTimer.restart()
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                id: viewPixQrBtn
+                                visible: pixCardCol.pixQrPayload !== ""
+                                implicitWidth: viewPixQrRow.implicitWidth + 20
+                                implicitHeight: 30
+                                radius: 15
+                                readonly property bool lit: line.pointerOver(viewPixQrBtn)
+                                color: lit ? line.ui.hover : Qt.alpha(line.ui.background, 0.55)
+                                border.color: lit ? line.ui.accent : line.ui.border
+                                border.width: 1
+                                RowLayout {
+                                    id: viewPixQrRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    AppIcon {
+                                        implicitWidth: 13
+                                        implicitHeight: 13
+                                        name: "qr-code"
+                                        color: viewPixQrBtn.lit ? line.ui.accent : line.ui.foreground
+                                    }
+                                    Label {
+                                        text: qsTr("View QR code")
+                                        color: viewPixQrBtn.lit ? line.ui.accent : line.ui.foreground
+                                        font.pixelSize: 12
+                                        font.weight: Font.Medium
+                                    }
+                                }
+                                TapHandler {
+                                    onTapped: line.ListView.view.openPixQr({
+                                        title: card.title || qsTr("Pix QR Code"),
+                                        amount: card.amount || "",
+                                        merchant: card.merchant || "",
+                                        key: card.key || "",
+                                        note: card.note || "",
+                                        qr: pixCardCol.pixQrPayload
+                                    })
+                                }
+                            }
+                        }
+                    }
+
+                    // WhatsApp Event card (calendar date/time, location, join link, RSVP)
+                    ColumnLayout {
+                        id: eventCardCol
+                        visible: cardType === "event"
+                        Layout.fillWidth: true
+                        spacing: 8
+                        readonly property bool evCanceled: !!card.canceled
+                        readonly property bool evInvite: !!card.invite
+                        readonly property bool evCanRespond: cardType === "event" && !evCanceled && !evInvite && !card.legacy && !!(card.secret && card.creator)
+                        readonly property var evStats: {
+                            let going = 0, maybe = 0, notGoing = 0
+                            let myStatus = ""
+                            const own = (backend.jid || "").toLowerCase()
+                            const map = card.responses || ({})
+                            const keys = Object.keys(map)
+                            for (let i = 0; i < keys.length; ++i) {
+                                const who = keys[i]
+                                const st = map[who]
+                                if (st === "going") going += 1
+                                else if (st === "maybe") maybe += 1
+                                else if (st === "not_going") notGoing += 1
+                                if (who.toLowerCase() === own)
+                                    myStatus = st
+                            }
+                            return {going: going, maybe: maybe, notGoing: notGoing, myStatus: myStatus}
+                        }
+                        function formatEventTime(startSec, endSec) {
+                            if (!startSec || startSec <= 0)
+                                return ""
+                            const s = new Date(startSec * 1000)
+                            const now = new Date()
+                            const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+                            const sDay = new Date(s.getFullYear(), s.getMonth(), s.getDate())
+                            const diffDays = Math.round((sDay.getTime() - today.getTime()) / 86400000)
+                            const dayMonth = Qt.formatDate(s, "d MMM")
+                            let dateStr = dayMonth
+                            if (diffDays === 0)
+                                dateStr = qsTr("Today, %1").arg(dayMonth)
+                            else if (diffDays === 1)
+                                dateStr = qsTr("Tomorrow, %1").arg(dayMonth)
+                            else if (s.getFullYear() !== now.getFullYear())
+                                dateStr = s.toLocaleDateString(Qt.locale(), Locale.ShortFormat)
+                            const startClock = Qt.formatTime(s, "HH:mm")
+                            if (endSec && endSec > startSec) {
+                                const e = new Date(endSec * 1000)
+                                const endClock = Qt.formatTime(e, "HH:mm")
+                                if (s.toDateString() === e.toDateString())
+                                    return dateStr + " · " + startClock + " – " + endClock
+                                return dateStr + " " + startClock + " – "
+                                     + Qt.formatDate(e, "d MMM") + " " + endClock
+                            }
+                            return dateStr + " · " + startClock
+                        }
+
+                        // Optional event cover banner (WhatsApp event_cover_image / EventInviteMessage)
+                        Rectangle {
+                            id: eventCoverCard
+                            visible: line.preview !== "" && eventCoverImg.status === Image.Ready
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 156
+                            radius: Math.max(4, theme.radius - 2)
+                            color: Qt.rgba(0, 0, 0, 0.2)
+                            clip: true
+
+                            Image {
+                                id: eventCoverImg
+                                anchors.fill: parent
+                                source: cardType === "event" ? line.preview : ""
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                smooth: true
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            Rectangle {
+                                Layout.alignment: Qt.AlignTop
+                                implicitWidth: 42
+                                implicitHeight: 42
+                                radius: 21
+                                color: Qt.alpha(eventCardCol.evCanceled ? line.ui.muted : line.ui.accent, 0.16)
+
+                                AppIcon {
+                                    anchors.centerIn: parent
+                                    implicitWidth: 20
+                                    implicitHeight: 20
+                                    name: "calendar"
+                                    color: eventCardCol.evCanceled ? line.ui.muted : line.ui.accent
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 3
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: card.name || qsTr("Event")
+                                    color: eventCardCol.evCanceled ? line.ui.muted : line.ui.foreground
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold
+                                    font.strikeout: eventCardCol.evCanceled
+                                    wrapMode: Text.Wrap
+                                }
+
+                                Label {
+                                    visible: eventCardCol.evCanceled
+                                    text: qsTr("Event canceled")
+                                    color: line.ui.error
+                                    font.pixelSize: 12
+                                    font.weight: Font.Medium
+                                }
+
+                                Label {
+                                    visible: text !== ""
+                                    Layout.fillWidth: true
+                                    text: eventCardCol.formatEventTime(Number(card.start || 0), Number(card.end || 0))
+                                    color: line.ui.muted
+                                    font.pixelSize: 12
+                                    wrapMode: Text.Wrap
+                                }
+
+                                Label {
+                                    visible: !!(card.description && card.description !== "")
+                                    Layout.fillWidth: true
+                                    text: card.description || ""
+                                    color: line.ui.foreground
+                                    font.pixelSize: 13
+                                    wrapMode: Text.Wrap
+                                }
+
+                                RowLayout {
+                                    visible: !!(card.location_name || card.location_address)
+                                    Layout.fillWidth: true
+                                    spacing: 5
+                                    AppIcon {
+                                        implicitWidth: 13
+                                        implicitHeight: 13
+                                        name: "pin"
+                                        color: line.ui.muted
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: [card.location_name || "", card.location_address || ""]
+                                              .filter(p => p !== "").join(" — ")
+                                        color: line.ui.muted
+                                        font.pixelSize: 12
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+                        }
+
+                        // Action links (join call / open location in map)
+                        Flow {
+                            visible: !!(card.join_link && card.join_link !== "")
+                                     || (card.lat !== undefined && card.lon !== undefined)
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Rectangle {
+                                id: eventJoinBtn
+                                visible: !!(card.join_link && card.join_link !== "")
+                                implicitWidth: eventJoinRow.implicitWidth + 20
+                                implicitHeight: 28
+                                radius: 14
+                                readonly property bool lit: line.pointerOver(eventJoinBtn)
+                                color: Qt.alpha(line.ui.accent, lit ? 0.28 : 0.16)
+                                border.color: Qt.alpha(line.ui.accent, lit ? 0.85 : 0.45)
+                                border.width: 1
+                                RowLayout {
+                                    id: eventJoinRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    AppIcon {
+                                        implicitWidth: 12
+                                        implicitHeight: 12
+                                        name: "external-link"
+                                        color: line.ui.accent
+                                    }
+                                    Label {
+                                        text: card.is_call ? qsTr("Join call") : qsTr("Open link")
+                                        color: line.ui.accent
+                                        font.pixelSize: 12
+                                        font.weight: Font.Medium
+                                    }
+                                }
+                                TapHandler { onTapped: backend.openLink(card.join_link) }
+                            }
+
+                            Rectangle {
+                                id: eventMapBtn
+                                visible: card.lat !== undefined && card.lon !== undefined
+                                implicitWidth: eventMapRow.implicitWidth + 20
+                                implicitHeight: 28
+                                radius: 14
+                                readonly property bool lit: line.pointerOver(eventMapBtn)
+                                color: lit ? line.ui.hover : Qt.alpha(line.ui.background, 0.55)
+                                border.color: line.ui.border
+                                border.width: 1
+                                RowLayout {
+                                    id: eventMapRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    AppIcon {
+                                        implicitWidth: 12
+                                        implicitHeight: 12
+                                        name: "pin"
+                                        color: line.ui.foreground
+                                    }
+                                    Label {
+                                        text: qsTr("Open in a map")
+                                        color: line.ui.foreground
+                                        font.pixelSize: 12
+                                    }
+                                }
+                                TapHandler {
+                                    onTapped: backend.openLink("https://maps.google.com/?q=" + card.lat + "," + card.lon)
+                                }
+                            }
+                        }
+
+                        // RSVP summary + interactive buttons
+                        Label {
+                            visible: eventCardCol.evStats.going > 0 || eventCardCol.evStats.maybe > 0 || eventCardCol.evStats.notGoing > 0
+                            Layout.fillWidth: true
+                            text: {
+                                const parts = []
+                                if (eventCardCol.evStats.going > 0)
+                                    parts.push(qsTr("%1 going").arg(eventCardCol.evStats.going))
+                                if (eventCardCol.evStats.maybe > 0)
+                                    parts.push(qsTr("%1 maybe").arg(eventCardCol.evStats.maybe))
+                                if (eventCardCol.evStats.notGoing > 0)
+                                    parts.push(qsTr("%1 not going").arg(eventCardCol.evStats.notGoing))
+                                return parts.join(" · ")
+                            }
+                            color: line.ui.muted
+                            font.pixelSize: 12
+                        }
+
+                        RowLayout {
+                            visible: eventCardCol.evCanRespond
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Repeater {
+                                model: [
+                                    {status: "going", label: qsTr("Going")},
+                                    {status: "maybe", label: qsTr("Maybe")},
+                                    {status: "not_going", label: qsTr("Not going")}
+                                ]
+                                delegate: Rectangle {
+                                    id: rsvpBtn
+                                    required property var modelData
+                                    readonly property bool active: eventCardCol.evStats.myStatus === modelData.status
+                                    readonly property bool lit: line.pointerOver(rsvpBtn)
+                                    Layout.fillWidth: true
+                                    implicitHeight: 30
+                                    radius: 15
+                                    color: active
+                                           ? Qt.alpha(line.ui.accent, 0.28)
+                                           : (lit ? line.ui.hover : Qt.alpha(line.ui.background, 0.55))
+                                    border.color: active ? line.ui.accent : line.ui.border
+                                    border.width: 1
+                                    Label {
+                                        anchors.centerIn: parent
+                                        text: rsvpBtn.modelData.label
+                                        color: rsvpBtn.active ? line.ui.accent : line.ui.foreground
+                                        font.pixelSize: 12
+                                        font.weight: rsvpBtn.active ? Font.DemiBold : Font.Normal
+                                    }
+                                    TapHandler {
+                                        onTapped: backend.respondWhatsAppEvent(line.messageId, rsvpBtn.modelData.status)
+                                    }
+                                }
+                            }
+                        }
+
+                        // WhatsApp-style bottom actions: Show event + Add to calendar
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 2
+                            implicitHeight: 1
+                            color: Qt.alpha(line.ui.border, 0.7)
+                        }
+
+                        Rectangle {
+                            id: showEventBtn
+                            Layout.fillWidth: true
+                            implicitHeight: 34
+                            radius: Math.min(6, theme.radius)
+                            readonly property bool lit: line.pointerOver(showEventBtn)
+                            color: lit ? Qt.alpha(line.ui.foreground, 0.08) : "transparent"
+
+                            Label {
+                                anchors.centerIn: parent
+                                text: qsTr("Show event")
+                                color: line.ui.accent
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                            }
+
+                            TapHandler {
+                                onTapped: line.ListView.view.openEventDetails(line.messageId, line.preview)
+                            }
+                        }
+
+                        Rectangle {
+                            visible: !eventCardCol.evCanceled && Number(card.start || 0) > 0
+                            Layout.fillWidth: true
+                            implicitHeight: 1
+                            color: Qt.alpha(line.ui.border, 0.7)
+                        }
+
+                        Rectangle {
+                            id: addCalendarBtn
+                            visible: !eventCardCol.evCanceled && Number(card.start || 0) > 0
+                            Layout.fillWidth: true
+                            implicitHeight: 34
+                            radius: Math.min(6, theme.radius)
+                            readonly property bool lit: line.pointerOver(addCalendarBtn)
+                            color: lit ? Qt.alpha(line.ui.foreground, 0.08) : "transparent"
+
+                            Label {
+                                anchors.centerIn: parent
+                                text: qsTr("Add to calendar")
+                                color: line.ui.accent
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                            }
+
+                            TapHandler {
+                                onTapped: backend.addWhatsAppEventToCalendar(line.messageId)
                             }
                         }
                     }

@@ -265,6 +265,9 @@ public:
     Q_INVOKABLE void voteWhatsAppPoll(qint64 messageId, int optionIndex);
     Q_INVOKABLE void refreshWhatsAppPoll(qint64 messageId);
     Q_INVOKABLE QVariantMap pollVoteDetails(qint64 messageId) const;
+    Q_INVOKABLE void respondWhatsAppEvent(qint64 messageId, const QString &status);
+    Q_INVOKABLE QVariantMap whatsAppEventDetails(qint64 messageId) const;
+    Q_INVOKABLE void addWhatsAppEventToCalendar(qint64 messageId);
     Q_INVOKABLE void toggleVoice(qint64 messageId);
     Q_INVOKABLE void seekVoice(qint64 messageId, double fraction);
     Q_INVOKABLE void cycleVoiceSpeed();
@@ -545,6 +548,18 @@ private:
                                  const QList<int> &choices, bool ok, const QString &error);
     void applyWhatsAppPollVote(const QString &chat, const QString &pollId,
                                const QString &voter, const QList<int> &choices);
+    void handleWhatsAppEventResponseRaw(const QString &chat, const QString &eventId,
+                                        const QString &responder, const QString &encPayloadB64,
+                                        const QString &encIvB64);
+    void handleWhatsAppEventResponseDecrypted(const QString &chat, const QString &eventId,
+                                              const QString &responder, const QString &status);
+    void handleWhatsAppEventResponded(const QString &chat, const QString &eventId,
+                                      const QString &responder, const QString &status,
+                                      bool ok, const QString &error);
+    void applyWhatsAppEventResponse(const QString &chat, const QString &eventId,
+                                    const QString &responder, const QString &status);
+    void handleWhatsAppEventCover(const QString &chat, const QString &eventId,
+                                  const QString &thumbnailB64, const QString &mediaJson);
     void requestWhatsAppCardRecovery(const HistoryEntry &entry, bool force = false);
     void downloadWhatsAppVoice(qint64 messageId, bool silent = true);
     void downloadWhatsAppSticker(qint64 messageId, bool silent = true);
@@ -805,6 +820,11 @@ private:
         qint64 stamp = 0;
     };
     QHash<QString, QList<PendingPollVote>> m_waPendingPollVotes;
+    struct PendingEventCover {
+        QString thumbnailB64;
+        QString mediaJson;
+    };
+    QHash<QString, PendingEventCover> m_waPendingEventCovers;
     QSet<QString> m_waPollVoting;
     QSet<qint64> m_waCardRecoveryRequested;
     struct PendingWaContact { QString jid; QString name; bool isBook; };

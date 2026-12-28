@@ -57,6 +57,11 @@ public:
                       qint64 anchorTimestamp, int count = 25,
                       const QString &messageId = {}, bool messageFromMe = false,
                       const QString &messageSender = {});
+    void respondEvent(const QString &chat, const QString &eventId, const QString &creator,
+                      const QString &secretB64, const QString &status);
+    void decryptEventResponse(const QString &chat, const QString &eventId, const QString &creator,
+                              const QString &responder, const QString &secretB64,
+                              const QString &encPayloadB64, const QString &encIvB64);
 
 signals:
     void statusChanged(const QString &state, const QString &qr, const QString &pairCode,
@@ -97,6 +102,15 @@ signals:
                            const QList<int> &choices, qint64 stamp);
     void pollVoted(const QString &chat, const QString &pollId, const QString &voter,
                    const QList<int> &choices, bool ok, const QString &error);
+    void eventResponseRawReceived(const QString &chat, const QString &eventId,
+                                  const QString &responder, const QString &encPayloadB64,
+                                  const QString &encIvB64);
+    void eventResponseDecrypted(const QString &chat, const QString &eventId,
+                                const QString &responder, const QString &status);
+    void eventResponded(const QString &chat, const QString &eventId, const QString &responder,
+                        const QString &status, bool ok, const QString &error);
+    void eventCoverReceived(const QString &chat, const QString &eventId,
+                            const QString &thumbnailB64, const QString &mediaJson);
 
 private:
     void sendCommand(const QVariantMap &cmd);

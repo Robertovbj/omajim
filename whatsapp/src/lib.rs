@@ -194,6 +194,22 @@ enum Command {
         #[serde(default)]
         message_sender: Option<String>,
     },
+    RespondEvent {
+        chat: String,
+        event_id: String,
+        creator: String,
+        secret_b64: String,
+        status: String,
+    },
+    DecryptEventResponse {
+        chat: String,
+        event_id: String,
+        creator: String,
+        responder: String,
+        secret_b64: String,
+        enc_payload_b64: String,
+        enc_iv_b64: String,
+    },
 }
 
 enum WorkerInput {
@@ -266,6 +282,19 @@ enum InternalEvent {
         voter: String,
         choices: Vec<usize>,
         stamp: i64,
+    },
+    EventResponded {
+        chat: String,
+        event_id: String,
+        status: String,
+        ok: bool,
+        error: Option<String>,
+    },
+    EventResponseDecrypted {
+        chat: String,
+        event_id: String,
+        responder: String,
+        status: String,
     },
 }
 
@@ -445,6 +474,36 @@ enum OutEvent {
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    EventResponseRaw {
+        chat: String,
+        event_id: String,
+        responder: String,
+        enc_payload_b64: String,
+        enc_iv_b64: String,
+    },
+    EventResponseDecrypted {
+        chat: String,
+        event_id: String,
+        responder: String,
+        status: String,
+    },
+    EventResponded {
+        chat: String,
+        event_id: String,
+        responder: String,
+        status: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    EventCover {
+        chat: String,
+        event_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thumbnail_b64: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        media_json: Option<String>,
     },
 }
 
@@ -1774,6 +1833,245 @@ impl Worker {
                     }
                 });
             }
+            Command::RespondEvent {
+                chat,
+                event_id,
+                creator,
+                secret_b64,
+                status,
+            } => {
+                let Some(client) = self.client.clone() else {
+                    self.sink.emit(&OutEvent::EventResponded {
+                        chat,
+                        event_id,
+                        responder: self.me_pn.clone().or_else(|| self.me_lid.clone()).unwrap_or_default(),
+                        status,
+                        ok: false,
+                        error: Some("Not connected to WhatsApp".to_owned()),
+                    });
+                    return;
+                };
+                let canonical_chat = self.canonical_str(&chat);
+                let target_str = self
+                    .chat_to_target
+                    .get(&canonical_chat)
+                    .cloned()
+                    .unwrap_or_else(|| canonical_chat.clone());
+                let (Ok(chat_jid), Ok(creator_jid), Ok(secret)) = (
+                    Jid::from_str(&target_str),
+                    Jid::from_str(&creator),
+                    base64::engine::general_purpose::STANDARD.decode(&secret_b64),
+                ) else {
+                    self.sink.emit(&OutEvent::EventResponded {
+                        chat,
+                        event_id,
+                        responder: self.me_pn.clone().or_else(|| self.me_lid.clone()).unwrap_or_default(),
+                        status,
+                        ok: false,
+                        error: Some("Missing event encryption key".to_owned()),
+                    });
+                    return;
+                };
+                let mut chat_jid = chat_jid;
+                if chat_jid.is_pn()
+                    && let Some(l) = self.pn_to_lid.get(chat_jid.user_base())
+                    && let Ok(lid) = Jid::from_str(&format!("{l}@lid"))
+                {
+                    chat_jid = lid;
+                }
+                let mut creator_jid = creator_jid;
+                if chat_jid.is_lid() && creator_jid.is_pn() {
+                    if let Some(l) = self.pn_to_lid.get(creator_jid.user_base())
+                        && let Ok(lid) = Jid::from_str(&format!("{l}@lid"))
+                    {
+                        creator_jid = lid;
+                    }
+                }
+                let resp_type = match status.as_str() {
+                    "going" => wa::message::event_response_message::EventResponseType::GOING,
+                    "not_going" => wa::message::event_response_message::EventResponseType::NOT_GOING,
+                    "maybe" => wa::message::event_response_message::EventResponseType::MAYBE,
+                    _ => wa::message::event_response_message::EventResponseType::UNKNOWN,
+                };
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result: anyhow::Result<()> = async {
+                        if chat_jid.is_pn()
+                            && let Ok(Some(entry)) = client.get_lid_pn_entry(&chat_jid).await
+                            && !entry.lid.is_empty()
+                            && let Ok(lid) = Jid::from_str(&format!("{}@lid", entry.lid))
+                        {
+                            chat_jid = lid;
+                        }
+                        if chat_jid.is_lid() && creator_jid.is_pn()
+                            && let Ok(Some(entry)) = client.get_lid_pn_entry(&creator_jid).await
+                            && !entry.lid.is_empty()
+                            && let Ok(lid) = Jid::from_str(&format!("{}@lid", entry.lid))
+                        {
+                            creator_jid = lid;
+                        }
+                        let own_pn = client
+                            .pn()
+                            .ok_or_else(|| anyhow::anyhow!("Not logged in"))?
+                            .to_non_ad();
+                        let responder_jid = if creator_jid.is_lid() || chat_jid.is_lid() {
+                            client.lid().map(|l| l.to_non_ad()).unwrap_or_else(|| own_pn.clone())
+                        } else {
+                            own_pn.clone()
+                        };
+                        let creator_str = creator_jid.to_non_ad().to_string();
+                        let responder_str = responder_jid.to_string();
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let mut ev_resp = wa::message::EventResponseMessage::default();
+                        ev_resp.response = Some(resp_type);
+                        ev_resp.timestamp_ms = Some(now_ms);
+                        let plaintext =
+                            whatsapp_rust::waproto::codec::event_response_message_to_vec(&ev_resp);
+                        let ctx = whatsapp_rust::wacore::secret_enc_addon::AddonContext {
+                            stanza_id: &event_id,
+                            parent_msg_original_sender: &creator_str,
+                            modification_sender: &responder_str,
+                            modification_type:
+                                whatsapp_rust::wacore::secret_enc_addon::ModificationType::EventResponse,
+                        };
+                        let (enc_payload, iv) =
+                            whatsapp_rust::wacore::secret_enc_addon::encrypt_addon(
+                                &plaintext, &secret, &ctx,
+                            )?;
+                        let from_me = own_pn.is_same_user_as(&creator_jid)
+                            || client
+                                .lid()
+                                .is_some_and(|l| l.is_same_user_as(&creator_jid));
+                        let mut key = wa::MessageKey::default();
+                        key.remote_jid = Some(chat_jid.to_string());
+                        key.from_me = Some(from_me);
+                        key.id = Some(event_id.clone());
+                        if chat_jid.is_group() {
+                            key.participant = Some(creator_str.clone());
+                        }
+                        let mut enc = wa::message::EncEventResponseMessage::default();
+                        enc.event_creation_message_key = Some(key).into();
+                        enc.enc_payload = Some(enc_payload);
+                        enc.enc_iv = Some(iv.to_vec());
+                        let mut proto = wa::Message::default();
+                        proto.enc_event_response_message = Some(enc).into();
+                        eprintln!(
+                            "[omajim-wa] respond_event sending chat={chat_jid} event_id={event_id} creator={creator_str} responder={responder_str} from_me={from_me} status={status}"
+                        );
+                        client.send_message(chat_jid, proto).await?;
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(ref e) = result {
+                        eprintln!("[omajim-wa] respond_event failed event_id={event_id}: {e}");
+                    }
+                    let _ = tx.send(WorkerInput::Internal(InternalEvent::EventResponded {
+                        chat,
+                        event_id,
+                        status,
+                        ok: result.is_ok(),
+                        error: result.err().map(|e| e.to_string()),
+                    }));
+                });
+            }
+            Command::DecryptEventResponse {
+                chat,
+                event_id,
+                creator,
+                responder,
+                secret_b64,
+                enc_payload_b64,
+                enc_iv_b64,
+            } => {
+                let (Some(client), Ok(creator_jid), Ok(responder_jid)) = (
+                    self.client.clone(),
+                    Jid::from_str(&creator),
+                    Jid::from_str(&responder),
+                ) else {
+                    return;
+                };
+                let (Ok(secret), Ok(enc_payload), Ok(enc_iv)) = (
+                    base64::engine::general_purpose::STANDARD.decode(&secret_b64),
+                    base64::engine::general_purpose::STANDARD.decode(&enc_payload_b64),
+                    base64::engine::general_purpose::STANDARD.decode(&enc_iv_b64),
+                ) else {
+                    return;
+                };
+                let mut creator_alts = vec![creator_jid.to_non_ad().to_string()];
+                if creator_jid.is_pn()
+                    && let Some(l) = self.pn_to_lid.get(creator_jid.user_base())
+                {
+                    creator_alts.push(format!("{l}@lid"));
+                } else if creator_jid.is_lid()
+                    && let Some(p) = self.lid_to_pn.get(creator_jid.user_base())
+                {
+                    creator_alts.push(format!("{p}@s.whatsapp.net"));
+                }
+                let mut responder_alts = vec![responder_jid.to_non_ad().to_string()];
+                if responder_jid.is_pn()
+                    && let Some(l) = self.pn_to_lid.get(responder_jid.user_base())
+                {
+                    responder_alts.push(format!("{l}@lid"));
+                } else if responder_jid.is_lid()
+                    && let Some(p) = self.lid_to_pn.get(responder_jid.user_base())
+                {
+                    responder_alts.push(format!("{p}@s.whatsapp.net"));
+                }
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(Some(entry)) = client.get_lid_pn_entry(&creator_jid).await {
+                        let a = format!("{}@lid", entry.lid);
+                        let b = format!("{}@s.whatsapp.net", entry.phone_number);
+                        if !creator_alts.contains(&a) { creator_alts.push(a); }
+                        if !creator_alts.contains(&b) { creator_alts.push(b); }
+                    }
+                    if let Ok(Some(entry)) = client.get_lid_pn_entry(&responder_jid).await {
+                        let a = format!("{}@lid", entry.lid);
+                        let b = format!("{}@s.whatsapp.net", entry.phone_number);
+                        if !responder_alts.contains(&a) { responder_alts.push(a); }
+                        if !responder_alts.contains(&b) { responder_alts.push(b); }
+                    }
+                    for c in &creator_alts {
+                        for r in &responder_alts {
+                            let ctx = whatsapp_rust::wacore::secret_enc_addon::AddonContext {
+                                stanza_id: &event_id,
+                                parent_msg_original_sender: c,
+                                modification_sender: r,
+                                modification_type:
+                                    whatsapp_rust::wacore::secret_enc_addon::ModificationType::EventResponse,
+                            };
+                            if let Ok(plain) = whatsapp_rust::wacore::secret_enc_addon::decrypt_addon(
+                                &enc_payload,
+                                &enc_iv,
+                                &secret,
+                                &ctx,
+                            ) && let Ok(ev_resp) =
+                                whatsapp_rust::waproto::codec::event_response_message_decode(&plain)
+                            {
+                                let status = event_response_status(ev_resp.response);
+                                eprintln!(
+                                    "[omajim-wa] decrypt_event_response ok event_id={event_id} responder={responder} status={status}"
+                                );
+                                let _ = tx.send(WorkerInput::Internal(
+                                    InternalEvent::EventResponseDecrypted {
+                                        chat,
+                                        event_id,
+                                        responder,
+                                        status: status.to_owned(),
+                                    },
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    eprintln!(
+                        "[omajim-wa] decrypt_event_response failed event_id={event_id} creators={creator_alts:?} responders={responder_alts:?}"
+                    );
+                });
+            }
             Command::StartChat { phone } => {
                 let Some(client) = self.client.clone() else {
                     self.sink.emit(&OutEvent::ChatStarted {
@@ -1971,6 +2269,40 @@ impl Worker {
                     stamp,
                 });
             }
+            InternalEvent::EventResponded {
+                chat,
+                event_id,
+                status,
+                ok,
+                error,
+            } => {
+                self.sink.emit(&OutEvent::EventResponded {
+                    chat,
+                    event_id,
+                    responder: self
+                        .me_pn
+                        .clone()
+                        .or_else(|| self.me_lid.clone())
+                        .unwrap_or_default(),
+                    status,
+                    ok,
+                    error,
+                });
+            }
+            InternalEvent::EventResponseDecrypted {
+                chat,
+                event_id,
+                responder,
+                status,
+            } => {
+                let canonical_responder = self.canonical_str(&responder);
+                self.sink.emit(&OutEvent::EventResponseDecrypted {
+                    chat,
+                    event_id,
+                    responder: canonical_responder,
+                    status,
+                });
+            }
         }
     }
 
@@ -2081,6 +2413,9 @@ impl Worker {
                 for inbound in batch.messages.iter() {
                     self.ingest_live(&inbound.message, &inbound.info);
                 }
+            }
+            E::UndecryptableMessage(u) => {
+                self.ingest_undecryptable(&u.info, u.unavailable_type, u.decrypt_fail_mode);
             }
             E::Receipt(receipt) => {
                 self.learn_source(&receipt.source);
@@ -2310,6 +2645,86 @@ impl Worker {
         );
     }
 
+    fn ingest_undecryptable(
+        &mut self,
+        info: &MessageInfo,
+        unavailable: wa_events::UnavailableType,
+        mode: wa_events::DecryptFailMode,
+    ) {
+        self.learn_source(&info.source);
+        if info.source.chat.is_status_broadcast()
+            || info.source.chat.server == "newsletter"
+            || mode == wa_events::DecryptFailMode::Hide
+        {
+            return;
+        }
+        let chat = self.canonical(&info.source.chat);
+        let sender = self.canonical(&info.source.sender);
+        let outgoing = info.source.is_from_me || self.is_me(&sender);
+        if !outgoing && is_usable_name(&info.push_name) {
+            self.push_names
+                .insert(sender.clone(), info.push_name.to_string());
+            self.sink.emit(&OutEvent::Contact {
+                jid: sender.clone(),
+                name: format!("~{}", info.push_name),
+                is_book: false,
+            });
+        }
+        let stamp = info.timestamp.timestamp();
+        let is_group = info.source.chat.is_group();
+        if outgoing {
+            self.read_self_until
+                .entry(chat.clone())
+                .and_modify(|t| *t = (*t).max(stamp))
+                .or_insert(stamp);
+        }
+        let already_read = !outgoing
+            && (self.read_self_ids.contains(info.id.as_str())
+                || self
+                    .read_self_until
+                    .get(&chat)
+                    .is_some_and(|&until| stamp <= until));
+
+        let live_location = info.media_type
+            == Some(whatsapp_rust::wacore::types::wire_enums::EncMediaType::LiveLocation);
+        let (card_json, body) = if live_location {
+            (
+                Some("{\"type\":\"live_location_phone\"}".to_owned()),
+                "[Mensagem disponível apenas no celular]".to_owned(),
+            )
+        } else {
+            match unavailable {
+                wa_events::UnavailableType::ViewOnce => (
+                    Some("{\"type\":\"view_once\",\"media\":\"media\"}".to_owned()),
+                    view_once_text("media").to_owned(),
+                ),
+                wa_events::UnavailableType::Hosted | wa_events::UnavailableType::Bot => (
+                    Some("{\"type\":\"phone_only\"}".to_owned()),
+                    "Esta mensagem só pode ser vista no celular.".to_owned(),
+                ),
+                _ => (
+                    Some("{\"type\":\"waiting\"}".to_owned()),
+                    "Aguardando esta mensagem. Abra o WhatsApp no seu celular.".to_owned(),
+                ),
+            }
+        };
+
+        self.sink.emit(&OutEvent::Message {
+            id: info.id.to_string(),
+            chat,
+            sender,
+            sender_name: info.push_name.to_string(),
+            outgoing,
+            body,
+            stamp,
+            is_group,
+            reply_id: None,
+            media: None,
+            card_json,
+            history: already_read,
+        });
+    }
+
     async fn ingest_history(&mut self, lazy: &wa_events::LazyHistorySync) {
         let compressed = lazy.compressed_bytes().clone();
         let parsed = tokio::task::spawn_blocking(
@@ -2484,10 +2899,24 @@ impl Worker {
                     continue;
                 }
                 if let Some(raw_msg) = web.message.as_option() {
+                    let base_msg = raw_msg.get_base_message();
+                    if is_paired_media_child(base_msg) {
+                        continue;
+                    }
+                    if let Some((event_id, thumbnail_b64, media_json)) = extract_event_cover(raw_msg, base_msg) {
+                        self.sink.emit(&OutEvent::EventCover {
+                            chat: chat.clone(),
+                            event_id,
+                            thumbnail_b64,
+                            media_json,
+                        });
+                        continue;
+                    }
                     let message = unwrap_message(raw_msg);
                     if message.reaction_message.is_set()
                         || message.protocol_message.is_set()
                         || message.poll_update_message.is_set()
+                        || message.enc_event_response_message.is_set()
                     {
                         self.emit_parsed_message(
                             id, &chat, &sender, sender_raw, sender_name, outgoing, stamp, is_group, raw_msg, true,
@@ -2516,7 +2945,7 @@ impl Worker {
                                 chat.clone()
                             }
                         });
-                    let card_json = if let Some(vo) = view_once_kind {
+                    let mut card_json = if let Some(vo) = view_once_kind {
                         Some(serde_json::json!({"type": "view_once", "media": vo}).to_string())
                     } else {
                         extract_card(
@@ -2526,19 +2955,28 @@ impl Worker {
                             stamp,
                             web.message_secret.as_deref(),
                             &web.poll_updates,
+                            &web.event_responses,
                             |s| self.canonical_str(s),
                             self.me_pn.as_deref().or(self.me_lid.as_deref()).unwrap_or(""),
                             &chat,
                             is_group,
                         )
                     };
-                    let body = if let Some(vo) = view_once_kind {
+                    let mut body = if let Some(vo) = view_once_kind {
                         view_once_text(vo).to_owned()
                     } else {
                         extract_text(message)
                     };
+                    if body.is_empty() && card_json.as_deref().is_some_and(|c| c.contains("\"type\":\"pix\"")) {
+                        body = "💳 Pix".to_owned();
+                    }
                     if body.is_empty() && media.is_none() && card_json.is_none() {
-                        continue;
+                        if is_unsupported_visible_message(message) {
+                            card_json = Some("{\"type\":\"unsupported\"}".to_owned());
+                            body = "Mensagem não suportada. Abra o WhatsApp no seu celular para vê-la.".to_owned();
+                        } else {
+                            continue;
+                        }
                     }
                     if stamp > last_msg_ts {
                         last_msg_ts = stamp;
@@ -2633,6 +3071,19 @@ impl Worker {
         raw_message: &wa::Message,
         history: bool,
     ) {
+        let base_msg = raw_message.get_base_message();
+        if is_paired_media_child(base_msg) {
+            return;
+        }
+        if let Some((event_id, thumbnail_b64, media_json)) = extract_event_cover(raw_message, base_msg) {
+            self.sink.emit(&OutEvent::EventCover {
+                chat: chat.to_owned(),
+                event_id,
+                thumbnail_b64,
+                media_json,
+            });
+            return;
+        }
         let message = unwrap_message(raw_message);
 
         // Reaction message
@@ -2715,6 +3166,40 @@ impl Worker {
             return;
         }
 
+        // Event RSVP response (encrypted)
+        if let Some(er) = message.enc_event_response_message.as_option() {
+            if let Some(key) = er.event_creation_message_key.as_option()
+                && let Some(event_id) = key.id.as_deref().filter(|s| !s.is_empty())
+                && let (Some(enc_payload), Some(enc_iv)) = (
+                    b64(er.enc_payload.as_deref().filter(|b| !b.is_empty())),
+                    b64(er.enc_iv.as_deref().filter(|b| !b.is_empty())),
+                )
+            {
+                let responder = if outgoing {
+                    self.me_pn
+                        .as_deref()
+                        .or(self.me_lid.as_deref())
+                        .unwrap_or(sender)
+                        .to_owned()
+                } else if !raw_sender.is_empty() {
+                    raw_sender.to_owned()
+                } else {
+                    sender.to_owned()
+                };
+                eprintln!(
+                    "[omajim-wa] event_response_raw chat={chat} event_id={event_id} responder={responder} outgoing={outgoing}"
+                );
+                self.sink.emit(&OutEvent::EventResponseRaw {
+                    chat: chat.to_owned(),
+                    event_id: event_id.to_owned(),
+                    responder,
+                    enc_payload_b64: enc_payload,
+                    enc_iv_b64: enc_iv,
+                });
+            }
+            return;
+        }
+
         let reply_id = extract_reply_id(message);
         let view_once_kind = detect_view_once_media(raw_message, message);
         let media = if view_once_kind.is_some() {
@@ -2734,7 +3219,7 @@ impl Worker {
         } else {
             chat
         };
-        let card_json = if let Some(vo) = view_once_kind {
+        let mut card_json = if let Some(vo) = view_once_kind {
             Some(serde_json::json!({"type": "view_once", "media": vo}).to_string())
         } else {
             extract_card(
@@ -2744,38 +3229,37 @@ impl Worker {
                 stamp,
                 None,
                 &[],
+                &[],
                 |s| self.canonical_str(s),
                 self.me_pn.as_deref().or(self.me_lid.as_deref()).unwrap_or(""),
                 chat,
                 is_group,
             )
         };
-        let body = if let Some(vo) = view_once_kind {
+        let mut body = if let Some(vo) = view_once_kind {
             view_once_text(vo).to_owned()
         } else {
             extract_text(message)
         };
 
+        if body.is_empty() && card_json.as_deref().is_some_and(|c| c.contains("\"type\":\"pix\"")) {
+            body = "💳 Pix".to_owned();
+        }
+
         if body.is_empty() && media.is_none() && card_json.is_none() {
-            if !history
-                && !message.sender_key_distribution_message.is_set()
-                && !message
-                    .fast_ratchet_key_sender_key_distribution_message
-                    .is_set()
-                && !message.sticker_sync_rmr_message.is_set()
-                && !message.message_history_bundle.is_set()
-                && !message.message_history_notice.is_set()
-            {
-                eprintln!(
-                    "[omajim-wa] skipped empty live message id={id} audio_sticker={} lottie={} sticker={} video={} audio={}",
-                    raw_message.audio_sticker_message.is_set(),
-                    raw_message.lottie_sticker_message.is_set(),
-                    message.sticker_message.is_set(),
-                    message.video_message.is_set(),
-                    message.audio_message.is_set(),
-                );
+            if is_unsupported_visible_message(message) {
+                if !history {
+                    eprintln!(
+                        "[omajim-wa] unsupported live message id={id} chat={chat} raw=[{}] base=[{}]",
+                        describe_message_fields(raw_message),
+                        describe_message_fields(message),
+                    );
+                }
+                card_json = Some("{\"type\":\"unsupported\"}".to_owned());
+                body = "Mensagem não suportada. Abra o WhatsApp no seu celular para vê-la.".to_owned();
+            } else {
+                return;
             }
-            return;
         }
 
         self.sink.emit(&OutEvent::Message {
@@ -2936,6 +3420,18 @@ fn extract_text(msg: &wa::Message) -> String {
         }
         return lines.join("\n");
     }
+    if let Some(ev) = msg.event_invite_message.as_option() {
+        let name = ev
+            .event_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Evento");
+        let mut lines = vec![format!("📅 {name}")];
+        if let Some(cap) = ev.caption.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(cap.to_owned());
+        }
+        return lines.join("\n");
+    }
     if let Some(inv) = msg.group_invite_message.as_option() {
         let name = inv
             .group_name
@@ -3021,17 +3517,10 @@ fn detect_view_once_media(raw: &wa::Message, base: &wa::Message) -> Option<&'sta
     if let Some(aud) = base.audio_message.as_option() {
         return Some(if aud.ptt.unwrap_or(false) { "voice" } else { "audio" });
     }
-    // Interactive/buttons/list messages reuse the view_once wrapper on WhatsApp;
-    // do not turn those into a view-once placeholder.
-    if base.interactive_message.is_set()
-        || base.buttons_message.is_set()
-        || base.list_message.is_set()
-        || base.conversation.is_some()
-        || base.extended_text_message.is_set()
-    {
-        return None;
-    }
-    Some("media")
+    // Non-media messages (interactive, events, buttons, etc.) can also travel
+    // inside a view_once wrapper on WhatsApp; only actual media becomes a
+    // view-once placeholder.
+    None
 }
 
 fn view_once_text(kind: &str) -> &'static str {
@@ -3057,6 +3546,8 @@ fn extract_reply_id(msg: &wa::Message) -> Option<String> {
         .or_else(|| msg.live_location_message.as_option().and_then(|m| m.context_info.as_option()))
         .or_else(|| msg.contact_message.as_option().and_then(|m| m.context_info.as_option()))
         .or_else(|| msg.contacts_array_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.event_message.as_option().and_then(|m| m.context_info.as_option()))
+        .or_else(|| msg.event_invite_message.as_option().and_then(|m| m.context_info.as_option()))
         .or_else(|| {
             msg.poll_creation_message
                 .as_option()
@@ -3081,22 +3572,59 @@ fn poll_choices_from_hashes(options: &[String], hashes: &[Vec<u8>]) -> Option<Ve
     Some(choices)
 }
 
+fn extract_any_message_secret<'a>(
+    raw: &'a wa::Message,
+    base: &'a wa::Message,
+    extra: Option<&'a [u8]>,
+) -> Option<&'a [u8]> {
+    if let Some(s) = extra.filter(|s| s.len() == 32) {
+        return Some(s);
+    }
+    let mut cur = raw;
+    for _ in 0..8 {
+        if let Some(s) = cur
+            .message_context_info
+            .as_option()
+            .and_then(|c| c.message_secret.as_deref())
+            .filter(|s| s.len() == 32)
+        {
+            return Some(s);
+        }
+        let next = cur
+            .device_sent_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+            .or_else(|| cur.ephemeral_message.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| cur.view_once_message.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| cur.view_once_message_v2.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| {
+                cur.view_once_message_v2_extension
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| cur.event_cover_image.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| cur.group_mentioned_message.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| cur.limit_sharing_message.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| cur.edited_message.as_option().and_then(|w| w.message.as_option()))
+            .or_else(|| cur.associated_child_message.as_option().and_then(|w| w.message.as_option()));
+        match next {
+            Some(inner) => cur = inner,
+            None => break,
+        }
+    }
+    base.message_context_info
+        .as_option()
+        .and_then(|c| c.message_secret.as_deref())
+        .filter(|s| s.len() == 32)
+}
+
 fn extract_poll_secret<'a>(raw: &'a wa::Message, base: &'a wa::Message) -> Option<&'a [u8]> {
     let poll = base
         .poll_creation_message
         .as_option()
         .or(base.poll_creation_message_v2.as_option())
         .or(base.poll_creation_message_v3.as_option());
-    raw.message_context_info
-        .as_option()
-        .and_then(|c| c.message_secret.as_deref())
-        .filter(|s| s.len() == 32)
-        .or_else(|| {
-            base.message_context_info
-                .as_option()
-                .and_then(|c| c.message_secret.as_deref())
-                .filter(|s| s.len() == 32)
-        })
+    extract_any_message_secret(raw, base, None)
         .or_else(|| poll.and_then(|p| p.enc_key.as_deref()).filter(|s| s.len() == 32))
 }
 
@@ -3118,6 +3646,480 @@ fn extract_vcard_waid(vcard: &str) -> Option<String> {
     None
 }
 
+fn event_response_status(
+    resp: Option<wa::message::event_response_message::EventResponseType>,
+) -> &'static str {
+    use wa::message::event_response_message::EventResponseType as T;
+    match resp {
+        Some(T::GOING) => "going",
+        Some(T::NOT_GOING) => "not_going",
+        Some(T::MAYBE) => "maybe",
+        _ => "",
+    }
+}
+
+fn format_currency_amount(currency: Option<&str>, amount_1000: Option<u64>) -> Option<String> {
+    let raw = amount_1000.filter(|&v| v > 0)?;
+    let cents = raw / 10;
+    let whole = cents / 100;
+    let frac = cents % 100;
+    match currency.unwrap_or("BRL") {
+        "BRL" => Some(format!("R$ {whole},{frac:02}")),
+        code => Some(format!("{code} {whole}.{frac:02}")),
+    }
+}
+
+fn is_paired_media_child(base: &wa::Message) -> bool {
+    use wa::context_info::PairedMediaType;
+    use wa::message_association::AssociationType;
+    let Some(child) = base
+        .associated_child_message
+        .as_option()
+        .and_then(|w| w.message.as_option())
+    else {
+        return false;
+    };
+    let assoc_skip = |m: &wa::Message| {
+        matches!(
+            m.message_context_info
+                .as_option()
+                .and_then(|c| c.message_association.as_option())
+                .and_then(|a| a.association_type),
+            Some(
+                AssociationType::MOTION_PHOTO
+                    | AssociationType::HD_IMAGE_DUAL_UPLOAD
+                    | AssociationType::HD_VIDEO_DUAL_UPLOAD
+                    | AssociationType::HEVC_VIDEO_DUAL_UPLOAD
+            )
+        )
+    };
+    let paired_skip = matches!(
+        child
+            .image_message
+            .as_option()
+            .and_then(|i| i.context_info.as_option())
+            .or_else(|| child.video_message.as_option().and_then(|v| v.context_info.as_option()))
+            .and_then(|c| c.paired_media_type),
+        Some(
+            PairedMediaType::MOTION_PHOTO_CHILD
+                | PairedMediaType::HD_IMAGE_CHILD
+                | PairedMediaType::HD_VIDEO_CHILD
+                | PairedMediaType::HEVC_VIDEO_CHILD
+        )
+    );
+    assoc_skip(base) || assoc_skip(child) || paired_skip
+}
+
+fn extract_event_cover(
+    raw: &wa::Message,
+    base: &wa::Message,
+) -> Option<(String, Option<String>, Option<String>)> {
+    use wa::message_association::AssociationType;
+
+    fn find_assoc(m: &wa::Message) -> Option<&wa::MessageAssociation> {
+        m.message_context_info
+            .as_option()
+            .and_then(|c| c.message_association.as_option())
+    }
+    let assoc = find_assoc(raw)
+        .filter(|a| a.association_type == Some(AssociationType::EVENT_COVER_IMAGE))
+        .or_else(|| {
+            find_assoc(base)
+                .filter(|a| a.association_type == Some(AssociationType::EVENT_COVER_IMAGE))
+        });
+
+    let inner = base
+        .event_cover_image
+        .as_option()
+        .and_then(|w| w.message.as_option())
+        .map(|m| m.get_base_message())
+        .or_else(|| {
+            assoc.and_then(|_| {
+                base.associated_child_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+                    .map(|m| m.get_base_message())
+                    .or(Some(base))
+            })
+        })?;
+
+    let img = inner.image_message.as_option()?;
+    let parent_id = assoc
+        .or_else(|| find_assoc(inner))
+        .or_else(|| find_assoc(raw))
+        .or_else(|| find_assoc(base))
+        .and_then(|a| a.parent_message_key.as_option())
+        .and_then(|k| k.id.as_deref())
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+
+    let thumb = b64(img.jpeg_thumbnail.as_deref().filter(|b| !b.is_empty()));
+    let media_json = extract_media(inner).map(|m| m.media_json);
+    eprintln!(
+        "[omajim-wa] event_cover parent={parent_id} has_thumb={} has_media={}",
+        thumb.is_some(),
+        media_json.is_some()
+    );
+    Some((parent_id, thumb, media_json))
+}
+
+fn is_internal_or_ignored_message(msg: &wa::Message) -> bool {
+    msg.protocol_message.is_set()
+        || msg.reaction_message.is_set()
+        || msg.poll_update_message.is_set()
+        || msg.enc_reaction_message.is_set()
+        || msg.enc_comment_message.is_set()
+        || msg.enc_event_response_message.is_set()
+        || msg.keep_in_chat_message.is_set()
+        || msg.pin_in_chat_message.is_set()
+        || msg.sender_key_distribution_message.is_set()
+        || msg.fast_ratchet_key_sender_key_distribution_message.is_set()
+        || msg.sticker_sync_rmr_message.is_set()
+        || msg.device_sent_message.is_set()
+        || msg.secret_encrypted_message.is_set()
+        || msg.message_history_bundle.is_set()
+        || msg.message_history_notice.is_set()
+        || msg.bot_invoke_message.is_set()
+        || msg.group_root_key_share.is_set()
+        || msg.root_secret_distribute_message.is_set()
+        || msg.poll_add_option_message.is_set()
+        || msg.bot_task_message.is_set()
+        || msg.status_notification_message.is_set()
+        || msg.album_message.is_set()
+        || msg.group_status_mention_message.is_set()
+}
+
+fn describe_message_fields(msg: &wa::Message) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(msg) {
+        for (k, v) in map {
+            if !v.is_null() && k != "messageContextInfo" {
+                parts.push(k);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return "unknown_or_empty".to_owned();
+    }
+    parts.join(",")
+}
+
+fn is_unsupported_visible_message(msg: &wa::Message) -> bool {
+    if is_internal_or_ignored_message(msg) {
+        return false;
+    }
+    let mut stripped = msg.clone();
+    stripped.message_context_info = Default::default();
+    stripped != wa::Message::default()
+}
+
+fn crc16_ccitt(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in bytes {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn emv_tlv(id: &str, value: &str) -> String {
+    format!("{id}{:02}{value}", value.len())
+}
+
+fn sanitize_pix_ascii(input: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => 'A',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'É' | 'È' | 'Ê' | 'Ë' => 'E',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'Í' | 'Ì' | 'Î' | 'Ï' => 'I',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'O',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'Ú' | 'Ù' | 'Û' | 'Ü' => 'U',
+            'ç' => 'c',
+            'Ç' => 'C',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            c if c.is_ascii() && (0x20..=0x7E).contains(&(c as u32)) => c,
+            _ => continue,
+        };
+        if mapped == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+        out.push(mapped);
+    }
+    out.trim_end().to_owned()
+}
+
+fn build_pix_brcode(
+    key: &str,
+    merchant: Option<&str>,
+    amount_decimal: Option<&str>,
+    txid: Option<&str>,
+    city: Option<&str>,
+) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let gui = emv_tlv("00", "BR.GOV.BCB.PIX");
+    let key_tlv = emv_tlv("01", key);
+    let merchant_acct = emv_tlv("26", &format!("{gui}{key_tlv}"));
+    let merchant_name = merchant
+        .map(|m| sanitize_pix_ascii(m, 25))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "PIX".to_owned());
+    let merchant_city = city
+        .map(|c| sanitize_pix_ascii(c, 15))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "SAO PAULO".to_owned());
+    let clean_txid: String = txid
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(25)
+        .collect();
+    let txid_val = if clean_txid.is_empty() { "***" } else { &clean_txid };
+    let add_data = emv_tlv("62", &emv_tlv("05", txid_val));
+
+    let mut payload = String::new();
+    payload.push_str(&emv_tlv("00", "01"));
+    payload.push_str(&merchant_acct);
+    payload.push_str(&emv_tlv("52", "0000"));
+    payload.push_str(&emv_tlv("53", "986"));
+    if let Some(amt) = amount_decimal.filter(|s| !s.is_empty()) {
+        payload.push_str(&emv_tlv("54", amt));
+    }
+    payload.push_str(&emv_tlv("58", "BR"));
+    payload.push_str(&emv_tlv("59", &merchant_name));
+    payload.push_str(&emv_tlv("60", &merchant_city));
+    payload.push_str(&add_data);
+    payload.push_str("6304");
+    let crc = crc16_ccitt(payload.as_bytes());
+    payload.push_str(&format!("{crc:04X}"));
+    Some(payload)
+}
+
+fn extract_pix_or_payment_card(msg: &wa::Message) -> Option<String> {
+    if let Some(inter) = msg.interactive_message.as_option() {
+        use wa::message::interactive_message::InteractiveMessage as Payload;
+        if let Some(Payload::NativeFlowMessage(flow)) = inter.interactive_message.as_ref() {
+            for btn in &flow.buttons {
+                let name = btn.name.as_deref().unwrap_or("");
+                if matches!(name, "payment_info" | "pix_dynamic_code" | "review_and_pay") {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".into(), serde_json::json!("pix"));
+                    let mut is_pix = name.contains("pix");
+                    let mut pix_key: Option<String> = None;
+                    let mut pix_code: Option<String> = None;
+                    let mut merchant_name: Option<String> = None;
+                    let mut city_name: Option<String> = None;
+                    let mut txid: Option<String> = None;
+                    let mut amount_decimal: Option<String> = None;
+
+                    if let Some(json_str) = btn.button_params_json.as_deref()
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+                    {
+                        let pick_str = |v: &serde_json::Value, field: &str| -> Option<String> {
+                            v.get(field)
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        };
+                        if let Some(r) = pick_str(&val, "reference_id")
+                            .or_else(|| val.get("order").and_then(|o| pick_str(o, "reference_id")))
+                        {
+                            txid = Some(r);
+                        }
+                        if let Some(c) = pick_str(&val, "code")
+                            .or_else(|| pick_str(&val, "pix_code"))
+                            .filter(|s| s.starts_with("000201"))
+                        {
+                            is_pix = true;
+                            pix_code = Some(c);
+                        }
+                        if let Some(settings) = val.get("payment_settings").and_then(|v| v.as_array()) {
+                            for s in settings {
+                                if let Some(pix) = s.get("pix_static_code").or_else(|| s.get("pix_dynamic_code")) {
+                                    is_pix = true;
+                                    if let Some(k) = pick_str(pix, "key") {
+                                        pix_key = Some(k);
+                                    }
+                                    if let Some(m) = pick_str(pix, "merchant_name") {
+                                        merchant_name = Some(m);
+                                    }
+                                    if let Some(c) = pick_str(pix, "city") {
+                                        city_name = Some(c);
+                                    }
+                                    if let Some(r) = pick_str(pix, "reference_id") {
+                                        txid = Some(r);
+                                    }
+                                    if let Some(code) = pick_str(pix, "code")
+                                        .or_else(|| pick_str(pix, "pix_code"))
+                                        .filter(|s| s.starts_with("000201"))
+                                    {
+                                        pix_code = Some(code);
+                                    }
+                                }
+                            }
+                        }
+                        if pix_key.is_none()
+                            && let Some(k) = pick_str(&val, "key")
+                        {
+                            is_pix = true;
+                            pix_key = Some(k);
+                        }
+                        if merchant_name.is_none()
+                            && let Some(m) = pick_str(&val, "merchant_name")
+                        {
+                            merchant_name = Some(m);
+                        }
+                        if city_name.is_none()
+                            && let Some(c) = pick_str(&val, "city")
+                        {
+                            city_name = Some(c);
+                        }
+                        let amt_node = val
+                            .get("total_amount")
+                            .or_else(|| val.get("order").and_then(|o| o.get("subtotal")));
+                        if let Some(amt_obj) = amt_node
+                            && let Some(amt) = amt_obj.get("value").and_then(|v| v.as_u64())
+                            && amt > 0
+                        {
+                            let offset = amt_obj
+                                .get("offset")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(100);
+                            let amount_1000 = if offset == 100 { amt.saturating_mul(10) } else { amt };
+                            let currency = val.get("currency").and_then(|v| v.as_str());
+                            if let Some(fmt) = format_currency_amount(currency, Some(amount_1000)) {
+                                obj.insert("amount".into(), serde_json::json!(fmt));
+                            }
+                            if currency.unwrap_or("BRL") == "BRL" {
+                                let cents = amount_1000 / 10;
+                                amount_decimal = Some(format!("{}.{:02}", cents / 100, cents % 100));
+                            }
+                        }
+                    }
+
+                    if let Some(ref k) = pix_key {
+                        obj.insert("key".into(), serde_json::json!(k));
+                    }
+                    if let Some(ref m) = merchant_name {
+                        obj.insert("merchant".into(), serde_json::json!(m));
+                    }
+                    if let Some(ref t) = txid {
+                        obj.insert("txid".into(), serde_json::json!(t));
+                    }
+                    let qr = pix_code.or_else(|| {
+                        pix_key.as_deref().and_then(|k| {
+                            build_pix_brcode(
+                                k,
+                                merchant_name.as_deref(),
+                                amount_decimal.as_deref(),
+                                txid.as_deref(),
+                                city_name.as_deref(),
+                            )
+                        })
+                    });
+                    if let Some(q) = qr {
+                        obj.insert("qr".into(), serde_json::json!(q));
+                    }
+
+                    let note = inter
+                        .body
+                        .as_option()
+                        .and_then(|b| b.text.as_deref())
+                        .filter(|s| !s.is_empty());
+                    if let Some(n) = note {
+                        obj.insert("note".into(), serde_json::json!(n));
+                    }
+                    obj.insert(
+                        "title".into(),
+                        serde_json::json!(if is_pix { "Pix" } else { "Pagamento" }),
+                    );
+                    return serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+                }
+            }
+        }
+    }
+
+    if let Some(req) = msg.request_payment_message.as_option() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("pix"));
+        obj.insert("title".into(), serde_json::json!("Pedido de pagamento"));
+        if let Some(fmt) =
+            format_currency_amount(req.currency_code_iso4217.as_deref(), req.amount1000)
+        {
+            obj.insert("amount".into(), serde_json::json!(fmt));
+        }
+        if let Some(note_msg) = req.note_message.as_option() {
+            let note = extract_text(note_msg.get_base_message());
+            if !note.is_empty() {
+                obj.insert("note".into(), serde_json::json!(note));
+            }
+        }
+        return serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+    }
+
+    if let Some(send) = msg.send_payment_message.as_option() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("pix"));
+        obj.insert("title".into(), serde_json::json!("Envio de pagamento"));
+        if let Some(note_msg) = send.note_message.as_option() {
+            let note = extract_text(note_msg.get_base_message());
+            if !note.is_empty() {
+                obj.insert("note".into(), serde_json::json!(note));
+            }
+        }
+        return serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+    }
+
+    if let Some(inv) = msg.payment_invite_message.as_option() {
+        let is_pix = inv.service_type
+            == Some(wa::message::payment_invite_message::ServiceType::PIX);
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("pix"));
+        obj.insert(
+            "title".into(),
+            serde_json::json!(if is_pix { "Pedido de Pix" } else { "Convite de pagamento" }),
+        );
+        return serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+    }
+
+    if let Some(inv) = msg.invoice_message.as_option() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("pix"));
+        obj.insert("title".into(), serde_json::json!("Cobrança"));
+        if let Some(note) = inv.note.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("note".into(), serde_json::json!(note));
+        }
+        return serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_card<F>(
     raw: &wa::Message,
@@ -3126,6 +4128,7 @@ fn extract_card<F>(
     stamp: i64,
     extra_secret: Option<&[u8]>,
     history_poll_updates: &[wa::PollUpdate],
+    history_event_responses: &[wa::EventResponse],
     canonical: F,
     me_jid: &str,
     chat: &str,
@@ -3134,6 +4137,174 @@ fn extract_card<F>(
 where
     F: Fn(&str) -> String,
 {
+    if let Some(ev) = msg.event_message.as_option() {
+        let name = ev
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Evento")
+            .to_owned();
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("event"));
+        obj.insert("name".into(), serde_json::json!(name));
+        if let Some(desc) = ev.description.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("description".into(), serde_json::json!(desc));
+        }
+        if let Some(start) = ev.start_time.filter(|&t| t > 0) {
+            obj.insert("start".into(), serde_json::json!(normalize_unix_ts(start as u64)));
+        }
+        if let Some(end) = ev.end_time.filter(|&t| t > 0) {
+            obj.insert("end".into(), serde_json::json!(normalize_unix_ts(end as u64)));
+        }
+        obj.insert("canceled".into(), serde_json::json!(ev.is_canceled.unwrap_or(false)));
+        if let Some(link) = ev.join_link.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("join_link".into(), serde_json::json!(link));
+        }
+        if ev.is_schedule_call == Some(true) {
+            obj.insert("is_call".into(), serde_json::json!(true));
+        }
+        if let Some(loc) = ev.location.as_option() {
+            if let Some(ln) = loc.name.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("location_name".into(), serde_json::json!(ln));
+            }
+            if let Some(la) = loc.address.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("location_address".into(), serde_json::json!(la));
+            }
+            let lat = loc.degrees_latitude.unwrap_or(0.0);
+            let lon = loc.degrees_longitude.unwrap_or(0.0);
+            if lat != 0.0 || lon != 0.0 {
+                obj.insert("lat".into(), serde_json::json!(lat));
+                obj.insert("lon".into(), serde_json::json!(lon));
+            }
+        }
+        if !creator_jid.is_empty() {
+            obj.insert("creator".into(), serde_json::json!(creator_jid));
+        }
+        if let Some(sec) = b64(extract_any_message_secret(raw, msg, extra_secret)) {
+            obj.insert("secret".into(), serde_json::json!(sec));
+        }
+        let mut responses = serde_json::Map::new();
+        for er in history_event_responses {
+            let Some(key) = er.event_response_message_key.as_option() else {
+                continue;
+            };
+            let Some(rm) = er.event_response_message.as_option() else {
+                continue;
+            };
+            let st = event_response_status(rm.response);
+            if st.is_empty() {
+                continue;
+            }
+            let from_me = key.from_me.unwrap_or(false);
+            let who = if from_me {
+                me_jid.to_owned()
+            } else {
+                let raw_who = key
+                    .participant
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!is_group).then_some(chat));
+                match raw_who {
+                    Some(s) => canonical(s),
+                    None => continue,
+                }
+            };
+            if !who.is_empty() {
+                responses.insert(who, serde_json::json!(st));
+            }
+        }
+        obj.insert("responses".into(), serde_json::Value::Object(responses));
+        eprintln!(
+            "[omajim-wa] event card chat={chat} name={name:?} has_secret={} start={:?} hist_responses={}",
+            obj.contains_key("secret"),
+            ev.start_time,
+            history_event_responses.len(),
+        );
+        return serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+    }
+
+    if let Some(ev) = msg.event_invite_message.as_option() {
+        let name = ev
+            .event_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Evento")
+            .to_owned();
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("event"));
+        obj.insert("invite".into(), serde_json::json!(true));
+        obj.insert("name".into(), serde_json::json!(name));
+        if let Some(cap) = ev.caption.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("description".into(), serde_json::json!(cap));
+        }
+        if let Some(start) = ev.start_time.filter(|&t| t > 0) {
+            obj.insert("start".into(), serde_json::json!(normalize_unix_ts(start as u64)));
+        }
+        if let Some(end) = ev.end_time.filter(|&t| t > 0) {
+            obj.insert("end".into(), serde_json::json!(normalize_unix_ts(end as u64)));
+        }
+        obj.insert("canceled".into(), serde_json::json!(ev.is_canceled.unwrap_or(false)));
+        if let Some(link) = ev.call_link.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("join_link".into(), serde_json::json!(link));
+            obj.insert("is_call".into(), serde_json::json!(true));
+        }
+        if let Some(thumb) = b64(ev.jpeg_thumbnail.as_deref().filter(|b| !b.is_empty())) {
+            obj.insert("thumbnail".into(), serde_json::json!(thumb));
+        }
+        if !creator_jid.is_empty() {
+            obj.insert("creator".into(), serde_json::json!(creator_jid));
+        }
+        if let Some(sec) = b64(extract_any_message_secret(raw, msg, extra_secret)) {
+            obj.insert("secret".into(), serde_json::json!(sec));
+        }
+        let mut responses = serde_json::Map::new();
+        for er in history_event_responses {
+            let Some(key) = er.event_response_message_key.as_option() else {
+                continue;
+            };
+            let Some(rm) = er.event_response_message.as_option() else {
+                continue;
+            };
+            let st = event_response_status(rm.response);
+            if st.is_empty() {
+                continue;
+            }
+            let from_me = key.from_me.unwrap_or(false);
+            let who = if from_me {
+                me_jid.to_owned()
+            } else {
+                let raw_who = key
+                    .participant
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!is_group).then_some(chat));
+                match raw_who {
+                    Some(s) => canonical(s),
+                    None => continue,
+                }
+            };
+            if !who.is_empty() {
+                responses.insert(who, serde_json::json!(st));
+            }
+        }
+        obj.insert("responses".into(), serde_json::Value::Object(responses));
+        eprintln!(
+            "[omajim-wa] event_invite card chat={chat} name={name:?} has_secret={} creator={creator_jid} event_id={:?} start={:?} hist_responses={}",
+            obj.contains_key("secret"),
+            ev.event_id,
+            ev.start_time,
+            history_event_responses.len(),
+        );
+        return serde_json::to_string(&serde_json::Value::Object(obj)).ok();
+    }
+
+    if msg.placeholder_message.is_set() {
+        return Some("{\"type\":\"phone_only\"}".to_owned());
+    }
+
+    if let Some(pix) = extract_pix_or_payment_card(msg) {
+        return Some(pix);
+    }
     if let Some(poll) = msg
         .poll_creation_message
         .as_option()
@@ -3369,11 +4540,56 @@ fn is_animated_webp(bytes: &[u8]) -> bool {
 
 fn unwrap_message(raw: &wa::Message) -> &wa::Message {
     let mut msg = raw.get_base_message();
-    for _ in 0..4 {
+    for _ in 0..6 {
         let next = msg
-            .audio_sticker_message
+            .event_cover_image
             .as_option()
             .and_then(|w| w.message.as_option())
+            .or_else(|| {
+                msg.group_mentioned_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.limit_sharing_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.spoiler_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.poll_creation_message_v4
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.poll_creation_option_image_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.question_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.question_reply_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.bot_forwarded_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
+            .or_else(|| {
+                msg.audio_sticker_message
+                    .as_option()
+                    .and_then(|w| w.message.as_option())
+            })
             .or_else(|| {
                 msg.lottie_sticker_message
                     .as_option()

@@ -876,6 +876,16 @@ Rectangle {
                 pollVotesDialog.openFor(messageId)
             }
 
+            // Pix BR Code QR modal (scannable by banking apps).
+            function openPixQr(info) {
+                pixQrDialog.openFor(info)
+            }
+
+            // WhatsApp Event details & RSVP modal.
+            function openEventDetails(messageId, previewUrl) {
+                eventDetailsDialog.openFor(messageId, previewUrl)
+            }
+
             // The pointer, in this view's coordinates, moved while selecting
             // text or picking messages.
             function extendSelection(point) {
@@ -3180,6 +3190,546 @@ Rectangle {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: pixQrDialog
+        property var info: ({})
+        property bool copiedCode: false
+        property bool copiedKey: false
+        function openFor(data) {
+            info = data || ({})
+            copiedCode = false
+            copiedKey = false
+            open()
+        }
+
+        Timer {
+            id: pixQrCopyTimer
+            interval: 1800
+            onTriggered: {
+                pixQrDialog.copiedCode = false
+                pixQrDialog.copiedKey = false
+            }
+        }
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(360, (parent ? parent.width : 420) - 32)
+        height: Math.min(pixQrCol.implicitHeight + 36, (parent ? parent.height : 600) - 48)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 18
+
+        Overlay.modal: Rectangle {
+            color: Qt.rgba(0, 0, 0, 0.55)
+        }
+
+        background: Rectangle {
+            radius: Math.max(8, theme.radius)
+            color: pane.ui.panel
+            border.color: pane.ui.border
+            border.width: 1
+        }
+
+        contentItem: ColumnLayout {
+            id: pixQrCol
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Label {
+                        Layout.fillWidth: true
+                        text: pixQrDialog.info.title || qsTr("Pix QR Code")
+                        color: pane.ui.foreground
+                        font.pixelSize: 16
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+                    Label {
+                        visible: !!(pixQrDialog.info.merchant && pixQrDialog.info.merchant !== "")
+                        Layout.fillWidth: true
+                        text: pixQrDialog.info.merchant || ""
+                        color: pane.ui.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                }
+                ToolButton {
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    hoverEnabled: true
+                    background: Rectangle {
+                        radius: Math.min(6, theme.radius)
+                        color: parent.hovered ? pane.ui.hover : "transparent"
+                    }
+                    contentItem: AppIcon {
+                        implicitWidth: 16
+                        implicitHeight: 16
+                        name: "close"
+                        color: pane.ui.muted
+                    }
+                    onClicked: pixQrDialog.close()
+                }
+            }
+
+            Label {
+                visible: !!(pixQrDialog.info.amount && pixQrDialog.info.amount !== "")
+                Layout.alignment: Qt.AlignHCenter
+                text: pixQrDialog.info.amount || ""
+                color: pane.ui.accent
+                font.pixelSize: 20
+                font.weight: Font.Bold
+            }
+
+            Rectangle {
+                Layout.alignment: Qt.AlignHCenter
+                implicitWidth: 244
+                implicitHeight: 244
+                radius: Math.max(8, theme.radius)
+                color: "white"
+
+                Image {
+                    anchors.centerIn: parent
+                    width: 220
+                    height: 220
+                    smooth: false
+                    cache: false
+                    source: pixQrDialog.info.qr
+                            ? "image://qr/" + encodeURIComponent(pixQrDialog.info.qr) : ""
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Point your banking app's camera to pay.")
+                color: pane.ui.muted
+                font.pixelSize: 12
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                AppButton {
+                    Layout.fillWidth: true
+                    primary: true
+                    visible: !!(pixQrDialog.info.qr && pixQrDialog.info.qr !== "")
+                    text: pixQrDialog.copiedCode ? qsTr("Pix code copied!") : qsTr("Copy Pix code")
+                    onClicked: {
+                        backend.copyText(pixQrDialog.info.qr || "")
+                        pixQrDialog.copiedCode = true
+                        pixQrDialog.copiedKey = false
+                        pixQrCopyTimer.restart()
+                    }
+                }
+
+                AppButton {
+                    Layout.fillWidth: true
+                    visible: !!(pixQrDialog.info.key && pixQrDialog.info.key !== "")
+                    text: pixQrDialog.copiedKey ? qsTr("Key copied!") : qsTr("Copy Pix key")
+                    onClicked: {
+                        backend.copyText(pixQrDialog.info.key || "")
+                        pixQrDialog.copiedKey = true
+                        pixQrDialog.copiedCode = false
+                        pixQrCopyTimer.restart()
+                    }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: eventDetailsDialog
+        property var details: ({})
+        property var currentMessageId: 0
+        property string coverPreview: ""
+        function openFor(messageId, previewUrl) {
+            currentMessageId = messageId
+            coverPreview = previewUrl || ""
+            details = backend.whatsAppEventDetails(messageId) || ({})
+            open()
+        }
+        function refreshDetails() {
+            if (visible && currentMessageId)
+                details = backend.whatsAppEventDetails(currentMessageId) || ({})
+        }
+        function formatRange(startSec, endSec) {
+            if (!startSec || startSec <= 0)
+                return ""
+            const s = new Date(startSec * 1000)
+            const now = new Date()
+            const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+            const sDay = new Date(s.getFullYear(), s.getMonth(), s.getDate())
+            const diffDays = Math.round((sDay.getTime() - today.getTime()) / 86400000)
+            const dayMonth = Qt.formatDate(s, "d MMM")
+            let dateStr = dayMonth
+            if (diffDays === 0)
+                dateStr = qsTr("Today, %1").arg(dayMonth)
+            else if (diffDays === 1)
+                dateStr = qsTr("Tomorrow, %1").arg(dayMonth)
+            else if (s.getFullYear() !== now.getFullYear())
+                dateStr = s.toLocaleDateString(Qt.locale(), Locale.ShortFormat)
+            const startClock = Qt.formatTime(s, "HH:mm")
+            if (endSec && endSec > startSec) {
+                const e = new Date(endSec * 1000)
+                const endClock = Qt.formatTime(e, "HH:mm")
+                if (s.toDateString() === e.toDateString())
+                    return dateStr + " · " + startClock + " – " + endClock
+                return dateStr + " " + startClock + " – "
+                     + Qt.formatDate(e, "d MMM") + " " + endClock
+            }
+            return dateStr + " · " + startClock
+        }
+
+        Connections {
+            target: backend.messages
+            function onDataChanged() { eventDetailsDialog.refreshDetails() }
+        }
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(420, (parent ? parent.width : 500) - 32)
+        height: Math.min(640,
+                         Math.max(300, eventDetailsHeader.implicitHeight + 12 + eventDetailsBody.implicitHeight + 12 + eventDetailsFooter.implicitHeight + 36),
+                         (parent ? parent.height : 680) - 48)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: 18
+
+        Overlay.modal: Rectangle {
+            color: Qt.rgba(0, 0, 0, 0.55)
+        }
+
+        background: Rectangle {
+            radius: Math.max(8, theme.radius)
+            color: pane.ui.panel
+            border.color: pane.ui.border
+            border.width: 1
+        }
+
+        contentItem: ColumnLayout {
+            id: eventDetailsCol
+            spacing: 12
+
+            RowLayout {
+                id: eventDetailsHeader
+                Layout.fillWidth: true
+                spacing: 8
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Event")
+                    color: pane.ui.foreground
+                    font.pixelSize: 16
+                    font.weight: Font.DemiBold
+                }
+                ToolButton {
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    hoverEnabled: true
+                    background: Rectangle {
+                        radius: Math.min(6, theme.radius)
+                        color: parent.hovered ? pane.ui.hover : "transparent"
+                    }
+                    contentItem: AppIcon {
+                        implicitWidth: 16
+                        implicitHeight: 16
+                        name: "close"
+                        color: pane.ui.muted
+                    }
+                    onClicked: eventDetailsDialog.close()
+                }
+            }
+
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.preferredHeight: eventDetailsBody.implicitHeight
+                contentWidth: width
+                contentHeight: eventDetailsBody.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                ColumnLayout {
+                    id: eventDetailsBody
+                    width: parent.width
+                    spacing: 12
+
+                    Rectangle {
+                        visible: eventDetailsDialog.coverPreview !== "" && evDlgCover.status === Image.Ready
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 172
+                        radius: Math.max(8, theme.radius)
+                        color: Qt.rgba(0, 0, 0, 0.2)
+                        clip: true
+
+                        Image {
+                            id: evDlgCover
+                            anchors.fill: parent
+                            source: eventDetailsDialog.coverPreview
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true
+                            smooth: true
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: eventDetailsDialog.details.name || qsTr("Event")
+                        color: eventDetailsDialog.details.canceled ? pane.ui.muted : pane.ui.foreground
+                        font.pixelSize: 20
+                        font.weight: Font.Bold
+                        font.strikeout: !!eventDetailsDialog.details.canceled
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        visible: !!eventDetailsDialog.details.canceled
+                        text: qsTr("Event canceled")
+                        color: pane.ui.error
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+
+                    RowLayout {
+                        visible: Number(eventDetailsDialog.details.start || 0) > 0
+                        Layout.fillWidth: true
+                        spacing: 10
+                        AppIcon {
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 2
+                            implicitWidth: 18
+                            implicitHeight: 18
+                            name: "calendar"
+                            color: pane.ui.muted
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                Layout.fillWidth: true
+                                text: eventDetailsDialog.formatRange(
+                                    Number(eventDetailsDialog.details.start || 0),
+                                    Number(eventDetailsDialog.details.end || 0))
+                                color: pane.ui.foreground
+                                font.pixelSize: 14
+                                wrapMode: Text.Wrap
+                            }
+                            Label {
+                                visible: !eventDetailsDialog.details.canceled
+                                text: qsTr("Add to calendar")
+                                color: pane.ui.accent
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.addWhatsAppEventToCalendar(eventDetailsDialog.currentMessageId)
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        visible: !!(eventDetailsDialog.details.description && eventDetailsDialog.details.description !== "")
+                        Layout.fillWidth: true
+                        text: eventDetailsDialog.details.description || ""
+                        color: pane.ui.foreground
+                        font.pixelSize: 13
+                        wrapMode: Text.Wrap
+                    }
+
+                    RowLayout {
+                        visible: !!(eventDetailsDialog.details.location_name || eventDetailsDialog.details.location_address)
+                        Layout.fillWidth: true
+                        spacing: 10
+                        AppIcon {
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 2
+                            implicitWidth: 18
+                            implicitHeight: 18
+                            name: "pin"
+                            color: pane.ui.muted
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                Layout.fillWidth: true
+                                text: [eventDetailsDialog.details.location_name || "",
+                                       eventDetailsDialog.details.location_address || ""]
+                                      .filter(p => p !== "").join(" — ")
+                                color: pane.ui.foreground
+                                font.pixelSize: 13
+                                wrapMode: Text.Wrap
+                            }
+                            Label {
+                                visible: eventDetailsDialog.details.lat !== undefined && eventDetailsDialog.details.lon !== undefined
+                                text: qsTr("Open in a map")
+                                color: pane.ui.accent
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.openLink(
+                                        "https://maps.google.com/?q=" + eventDetailsDialog.details.lat
+                                        + "," + eventDetailsDialog.details.lon)
+                                }
+                            }
+                        }
+                    }
+
+                    AppButton {
+                        visible: !!(eventDetailsDialog.details.join_link && eventDetailsDialog.details.join_link !== "")
+                        Layout.fillWidth: true
+                        primary: true
+                        text: eventDetailsDialog.details.is_call ? qsTr("Join call") : qsTr("Open link")
+                        onClicked: backend.openLink(eventDetailsDialog.details.join_link)
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 1
+                        color: pane.ui.border
+                    }
+
+                    Label {
+                        visible: Number(eventDetailsDialog.details.total_responses || 0) === 0
+                        text: qsTr("No responses yet")
+                        color: pane.ui.muted
+                        font.pixelSize: 12
+                        font.italic: true
+                    }
+
+                    Repeater {
+                        model: eventDetailsDialog.details.groups || []
+                        delegate: ColumnLayout {
+                            required property var modelData
+                            visible: modelData.people && modelData.people.length > 0
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.label
+                                    color: pane.ui.foreground
+                                    font.pixelSize: 14
+                                    font.weight: Font.DemiBold
+                                }
+                                Label {
+                                    text: qsTr("%n person(s)", "", modelData.people.length)
+                                    color: pane.ui.muted
+                                    font.pixelSize: 12
+                                }
+                            }
+
+                            Repeater {
+                                model: modelData.people || []
+                                delegate: RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    ContactAvatar {
+                                        implicitWidth: 32
+                                        implicitHeight: 32
+                                        name: modelData.name || ""
+                                        jid: modelData.jid || ""
+                                        source: modelData.avatar || ""
+                                        presence: ""
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: modelData.name || ""
+                                        color: pane.ui.foreground
+                                        font.pixelSize: 14
+                                        elide: Text.ElideRight
+                                    }
+                                    Rectangle {
+                                        visible: !!modelData.organizer
+                                        implicitWidth: orgLbl.implicitWidth + 14
+                                        implicitHeight: 22
+                                        radius: 6
+                                        color: Qt.alpha(pane.ui.accent, 0.18)
+                                        Label {
+                                            id: orgLbl
+                                            anchors.centerIn: parent
+                                            text: qsTr("Organizer")
+                                            color: pane.ui.accent
+                                            font.pixelSize: 11
+                                            font.weight: Font.Medium
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ColumnLayout {
+                id: eventDetailsFooter
+                Layout.fillWidth: true
+                spacing: 8
+
+                Rectangle {
+                    visible: !eventDetailsDialog.details.canceled
+                    Layout.fillWidth: true
+                    implicitHeight: 1
+                    color: pane.ui.border
+                }
+
+                RowLayout {
+                    visible: !eventDetailsDialog.details.canceled && !!eventDetailsDialog.details.can_respond
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Repeater {
+                        model: [
+                            {status: "going", label: qsTr("Going")},
+                            {status: "maybe", label: qsTr("Maybe")},
+                            {status: "not_going", label: qsTr("Not going")}
+                        ]
+                        delegate: AppButton {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            primary: eventDetailsDialog.details.my_status === modelData.status
+                            text: modelData.label
+                            onClicked: backend.respondWhatsAppEvent(
+                                eventDetailsDialog.currentMessageId, modelData.status)
+                        }
+                    }
+                }
+
+                AppButton {
+                    visible: !eventDetailsDialog.details.canceled && !eventDetailsDialog.details.can_respond && !eventDetailsDialog.details.invite
+                    Layout.fillWidth: true
+                    text: qsTr("Sync event")
+                    onClicked: backend.refreshWhatsAppPoll(eventDetailsDialog.currentMessageId)
+                }
+
+                Label {
+                    visible: !eventDetailsDialog.details.canceled && !!eventDetailsDialog.details.invite
+                    Layout.fillWidth: true
+                    text: qsTr("To RSVP to this event, respond in WhatsApp on your phone.")
+                    color: pane.ui.muted
+                    font.pixelSize: 12
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
                 }
             }
         }

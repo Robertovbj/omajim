@@ -4,6 +4,7 @@
 
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -12,6 +13,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMimeDatabase>
+#include <QStandardPaths>
+#include <QUrl>
 #include <QUuid>
 #include <algorithm>
 
@@ -69,6 +72,10 @@ void Backend::ensureWhatsAppClient() {
     connect(m_wa.get(), &WhatsAppClient::pollVoteRawReceived, this, &Backend::handleWhatsAppPollVoteRaw);
     connect(m_wa.get(), &WhatsAppClient::pollVoteDecrypted, this, &Backend::handleWhatsAppPollVoteDecrypted);
     connect(m_wa.get(), &WhatsAppClient::pollVoted, this, &Backend::handleWhatsAppPollVoted);
+    connect(m_wa.get(), &WhatsAppClient::eventResponseRawReceived, this, &Backend::handleWhatsAppEventResponseRaw);
+    connect(m_wa.get(), &WhatsAppClient::eventResponseDecrypted, this, &Backend::handleWhatsAppEventResponseDecrypted);
+    connect(m_wa.get(), &WhatsAppClient::eventResponded, this, &Backend::handleWhatsAppEventResponded);
+    connect(m_wa.get(), &WhatsAppClient::eventCoverReceived, this, &Backend::handleWhatsAppEventCover);
 }
 
 void Backend::startWhatsAppPairing() {
@@ -663,6 +670,29 @@ void Backend::handleWhatsAppMessage(const QVariantMap &msg) {
     }
 
     if (existing.id != 0 || m_history.contains(chat, id, id, body)) {
+        // If we previously stored a temporary "waiting" undecryptable placeholder
+        // and the real decrypted message has now arrived, replace it in place.
+        if (existing.id != 0
+            && existing.url == QLatin1String("wa-card:{\"type\":\"waiting\"}")
+            && !cardJson.contains(QLatin1String("\"type\":\"waiting\""))) {
+            const QString newUrl = !media.isEmpty()
+                ? QStringLiteral("wa-media:") + media.value(QStringLiteral("media_json")).toString()
+                : (!cardJson.isEmpty() ? QStringLiteral("wa-card:") + cardJson : QString());
+            if (media.isEmpty()) {
+                m_history.revoke(existing.id, targetChat, id, body, newUrl);
+                if (targetChat == m_currentChat) {
+                    m_messages.revoke(existing.id, body, newUrl);
+                    HistoryEntry updated = existing;
+                    updated.body = body;
+                    updated.url = newUrl;
+                    ensurePreview(updated);
+                }
+                const HistoryEntry last = m_history.lastLine(targetChat);
+                if (last.id == existing.id)
+                    m_contacts.setActivity(targetChat, last.stamp, previewOf(last), last.outgoing);
+                return;
+            }
+        }
         const bool upgradeSender = isGroup && !outgoing && sender.contains(QLatin1Char('@'));
         const QString mediaJson = media.value(QStringLiteral("media_json")).toString();
         const bool upgradeMedia = !media.isEmpty()
@@ -712,8 +742,13 @@ void Backend::handleWhatsAppMessage(const QVariantMap &msg) {
                         // Merge secret or votes if the incoming card has more data.
                         QJsonObject oldObj = QJsonDocument::fromJson(existing.url.mid(8).toUtf8()).object();
                         const QJsonObject incObj = QJsonDocument::fromJson(cardJson.toUtf8()).object();
+                        const QString oldType = oldObj.value(QStringLiteral("type")).toString();
+                        const QString incType = incObj.value(QStringLiteral("type")).toString();
                         bool changed = false;
-                        if (oldObj.value(QStringLiteral("type")).toString() == QLatin1String("poll")) {
+                        if ((oldType == QLatin1String("unsupported") || oldType == QLatin1String("waiting"))
+                            && incType != oldType && !incType.isEmpty()) {
+                            newUrl = QStringLiteral("wa-card:") + cardJson;
+                        } else if (oldType == QLatin1String("poll")) {
                             if (oldObj.value(QStringLiteral("secret")).toString().isEmpty()
                                 && !incObj.value(QStringLiteral("secret")).toString().isEmpty()) {
                                 oldObj.insert(QStringLiteral("secret"), incObj.value(QStringLiteral("secret")));
@@ -734,6 +769,40 @@ void Backend::handleWhatsAppMessage(const QVariantMap &msg) {
                             }
                             if (changed) {
                                 oldObj.insert(QStringLiteral("votes"), votes);
+                                newUrl = QStringLiteral("wa-card:")
+                                    + QString::fromUtf8(QJsonDocument(oldObj).toJson(QJsonDocument::Compact));
+                            }
+                        } else if (oldType == QLatin1String("event") && incType == QLatin1String("event")) {
+                            if (incObj.value(QStringLiteral("invite")).toBool()
+                                && !oldObj.value(QStringLiteral("invite")).toBool()) {
+                                oldObj.insert(QStringLiteral("invite"), true);
+                                changed = true;
+                            }
+                            if (oldObj.value(QStringLiteral("secret")).toString().isEmpty()
+                                && !incObj.value(QStringLiteral("secret")).toString().isEmpty()) {
+                                oldObj.insert(QStringLiteral("secret"), incObj.value(QStringLiteral("secret")));
+                                changed = true;
+                            }
+                            if (oldObj.value(QStringLiteral("creator")).toString().isEmpty()
+                                && !incObj.value(QStringLiteral("creator")).toString().isEmpty()) {
+                                oldObj.insert(QStringLiteral("creator"), incObj.value(QStringLiteral("creator")));
+                                changed = true;
+                            }
+                            if (incObj.value(QStringLiteral("canceled")).toBool()
+                                && !oldObj.value(QStringLiteral("canceled")).toBool()) {
+                                oldObj.insert(QStringLiteral("canceled"), true);
+                                changed = true;
+                            }
+                            QJsonObject resps = oldObj.value(QStringLiteral("responses")).toObject();
+                            const QJsonObject incResps = incObj.value(QStringLiteral("responses")).toObject();
+                            for (auto it = incResps.constBegin(); it != incResps.constEnd(); ++it) {
+                                if (resps.value(it.key()) != it.value()) {
+                                    resps.insert(it.key(), it.value());
+                                    changed = true;
+                                }
+                            }
+                            if (changed) {
+                                oldObj.insert(QStringLiteral("responses"), resps);
                                 newUrl = QStringLiteral("wa-card:")
                                     + QString::fromUtf8(QJsonDocument(oldObj).toJson(QJsonDocument::Compact));
                             }
@@ -795,12 +864,33 @@ void Backend::handleWhatsAppMessage(const QVariantMap &msg) {
     const Delivery delivery = isHistory ? Delivery::ArchivedSilently : Delivery::Live;
     addEntry(entry, delivery);
 
+    // A live message arriving with history=true (e.g. already read on phone)
+    // sets m_reloadCurrentChat instead of appending directly; when not inside
+    // a history batch drain, reload the open chat immediately so it appears.
+    if (m_reloadCurrentChat && m_waHistoryQueue.isEmpty() && !m_currentChat.isEmpty()) {
+        m_reloadCurrentChat = false;
+        m_messages.reset(m_history.recent(m_currentChat, 200));
+        for (const HistoryEntry &e : m_messages.entries()) {
+            ensurePreview(e);
+            decorate(e);
+        }
+    }
+
     // Drain any encrypted poll votes that arrived before the poll message itself.
     if (!cardJson.isEmpty() && cardJson.contains(QLatin1String("\"type\":\"poll\""))) {
         const QString key = chat + QLatin1Char('|') + id;
         const auto queued = m_waPendingPollVotes.take(key);
         for (const auto &pv : queued)
             handleWhatsAppPollVoteRaw(chat, id, pv.voter, pv.encPayloadB64, pv.encIvB64, pv.stamp);
+    }
+
+    // Drain any event cover image that arrived before the event message itself.
+    if (!cardJson.isEmpty() && cardJson.contains(QLatin1String("\"type\":\"event\""))) {
+        const QString key = chat + QLatin1Char('|') + id;
+        if (m_waPendingEventCovers.contains(key)) {
+            const PendingEventCover cov = m_waPendingEventCovers.take(key);
+            handleWhatsAppEventCover(chat, id, cov.thumbnailB64, cov.mediaJson);
+        }
     }
 
     if (outgoing && !isHistory) {
@@ -1057,7 +1147,26 @@ void Backend::handleWhatsAppPreviewReady(const QString &id, const QString &chat,
     if (histId == 0 || src.isNull())
         return;
     const HistoryEntry entry = m_history.byId(histId);
-    if (entry.id == 0 || !entry.url.startsWith(QLatin1String("wa-media:")))
+    if (entry.id == 0)
+        return;
+    if (id.startsWith(QLatin1String("evcover:")) && entry.url.startsWith(QLatin1String("wa-card:"))) {
+        const QJsonObject cardObj = QJsonDocument::fromJson(entry.url.mid(8).toUtf8()).object();
+        const QString coverMedia = cardObj.value(QStringLiteral("cover_media")).toString();
+        if (coverMedia.isEmpty())
+            return;
+        const QString hash = QString::fromLatin1(
+            QCryptographicHash::hash(coverMedia.toUtf8(), QCryptographicHash::Sha1).toHex());
+        const QString path = QDir(m_dataDirectory).filePath(
+            "accounts/" + m_jid + "/previews/evcover_" + hash + ".jpg");
+        if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+            return;
+        const QImage scaled = src.width() > 640
+            ? src.scaledToWidth(640, Qt::SmoothTransformation) : src;
+        if (scaled.save(path, "JPEG", 90) && normalizedJid(chat) == m_currentChat)
+            showPreview(entry.id, path);
+        return;
+    }
+    if (!entry.url.startsWith(QLatin1String("wa-media:")))
         return;
     const QJsonObject obj = QJsonDocument::fromJson(entry.url.mid(9).toUtf8()).object();
     const bool isSticker = obj.value(QStringLiteral("kind")).toString() == QLatin1String("sticker");
@@ -1866,4 +1975,295 @@ QVariantMap Backend::pollVoteDetails(qint64 messageId) const {
     result.insert(QStringLiteral("options"), optionsOut);
     result.insert(QStringLiteral("totalVoters"), totalVoters);
     return result;
+}
+
+void Backend::handleWhatsAppEventResponseRaw(const QString &chat, const QString &eventId,
+                                             const QString &responder, const QString &encPayloadB64,
+                                             const QString &encIvB64) {
+    if (!m_wa || chat.isEmpty() || eventId.isEmpty() || encPayloadB64.isEmpty() || encIvB64.isEmpty())
+        return;
+    const QString bareChat = normalizedJid(chat);
+    const HistoryEntry entry = m_history.findByAnyId(bareChat, eventId);
+    if (entry.id == 0 || !entry.url.startsWith(QLatin1String("wa-card:")))
+        return;
+    const QJsonObject obj = QJsonDocument::fromJson(entry.url.mid(8).toUtf8()).object();
+    if (obj.value(QStringLiteral("type")).toString() != QLatin1String("event"))
+        return;
+    const QString secretB64 = obj.value(QStringLiteral("secret")).toString();
+    const QString creator = obj.value(QStringLiteral("creator")).toString();
+    if (secretB64.isEmpty() || creator.isEmpty()) {
+        qWarning("[omajim-wa] event_response_raw missing secret/creator for eventId=%s",
+                 qPrintable(eventId));
+        return;
+    }
+    m_wa->decryptEventResponse(bareChat, eventId, creator, responder, secretB64, encPayloadB64, encIvB64);
+}
+
+void Backend::applyWhatsAppEventResponse(const QString &chat, const QString &eventId,
+                                         const QString &responder, const QString &status) {
+    const QString bareChat = normalizedJid(chat);
+    QString who = normalizedJid(responder);
+    if (who.isEmpty())
+        who = m_jid;
+    if (m_waLidToPn.contains(who))
+        who = m_waLidToPn.value(who);
+
+    const HistoryEntry entry = m_history.findByAnyId(bareChat, eventId);
+    if (entry.id == 0 || !entry.url.startsWith(QLatin1String("wa-card:")))
+        return;
+    QJsonObject obj = QJsonDocument::fromJson(entry.url.mid(8).toUtf8()).object();
+    if (obj.value(QStringLiteral("type")).toString() != QLatin1String("event"))
+        return;
+
+    QJsonObject responses = obj.value(QStringLiteral("responses")).toObject();
+    if (status.isEmpty())
+        responses.remove(who);
+    else
+        responses.insert(who, status);
+    obj.insert(QStringLiteral("responses"), responses);
+
+    const QString newUrl = QStringLiteral("wa-card:")
+        + QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    m_history.setLink(entry.id, newUrl, entry.xmppId);
+    if (bareChat == m_currentChat)
+        m_messages.setLink(entry.id, newUrl, entry.xmppId);
+}
+
+void Backend::handleWhatsAppEventResponseDecrypted(const QString &chat, const QString &eventId,
+                                                   const QString &responder, const QString &status) {
+    applyWhatsAppEventResponse(chat, eventId, responder, status);
+}
+
+void Backend::handleWhatsAppEventResponded(const QString &chat, const QString &eventId,
+                                           const QString &responder, const QString &status,
+                                           bool ok, const QString &error) {
+    if (!ok) {
+        setError(error.isEmpty() ? tr("Could not send your response. Please try again.") : error);
+        return;
+    }
+    applyWhatsAppEventResponse(chat, eventId, responder.isEmpty() ? m_jid : responder, status);
+}
+
+void Backend::respondWhatsAppEvent(qint64 messageId, const QString &status) {
+    if (!m_wa || m_waState != QLatin1String("connected")) {
+        setError(tr("You're offline, so your response wasn't sent."));
+        return;
+    }
+    const HistoryEntry entry = m_history.byId(messageId);
+    if (entry.id == 0 || !entry.url.startsWith(QLatin1String("wa-card:")))
+        return;
+    const QJsonObject obj = QJsonDocument::fromJson(entry.url.mid(8).toUtf8()).object();
+    if (obj.value(QStringLiteral("type")).toString() != QLatin1String("event"))
+        return;
+    const QString secretB64 = obj.value(QStringLiteral("secret")).toString();
+    const QString creator = obj.value(QStringLiteral("creator")).toString();
+    if (secretB64.isEmpty() || creator.isEmpty()) {
+        setError(tr("This event can't be answered because its key isn't available."));
+        return;
+    }
+    m_wa->respondEvent(entry.peer, entry.xmppId, creator, secretB64, status);
+}
+
+void Backend::handleWhatsAppEventCover(const QString &chat, const QString &eventId,
+                                       const QString &thumbnailB64, const QString &mediaJson) {
+    const QString bareChat = normalizedJid(chat);
+    if (bareChat.isEmpty() || eventId.isEmpty() || (thumbnailB64.isEmpty() && mediaJson.isEmpty()))
+        return;
+    const HistoryEntry entry = m_history.findByAnyId(bareChat, eventId);
+    if (entry.id == 0 || !entry.url.startsWith(QLatin1String("wa-card:"))) {
+        m_waPendingEventCovers.insert(bareChat + QLatin1Char('|') + eventId,
+                                      PendingEventCover{thumbnailB64, mediaJson});
+        return;
+    }
+    QJsonObject obj = QJsonDocument::fromJson(entry.url.mid(8).toUtf8()).object();
+    if (obj.value(QStringLiteral("type")).toString() != QLatin1String("event"))
+        return;
+    bool changed = false;
+    if (!thumbnailB64.isEmpty() && obj.value(QStringLiteral("thumbnail")).toString() != thumbnailB64) {
+        obj.insert(QStringLiteral("thumbnail"), thumbnailB64);
+        changed = true;
+    }
+    if (!mediaJson.isEmpty() && obj.value(QStringLiteral("cover_media")).toString() != mediaJson) {
+        obj.insert(QStringLiteral("cover_media"), mediaJson);
+        changed = true;
+    }
+    if (!changed)
+        return;
+    const QString newUrl = QStringLiteral("wa-card:")
+        + QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    m_history.setLink(entry.id, newUrl, entry.xmppId);
+    if (bareChat == m_currentChat) {
+        m_messages.setLink(entry.id, newUrl, entry.xmppId);
+        HistoryEntry updated = entry;
+        updated.url = newUrl;
+        ensurePreview(updated);
+    }
+}
+
+QVariantMap Backend::whatsAppEventDetails(qint64 messageId) const {
+    QVariantMap result;
+    const HistoryEntry entry = m_history.byId(messageId);
+    if (entry.id == 0 || !entry.url.startsWith(QLatin1String("wa-card:")))
+        return result;
+    const QJsonObject obj = QJsonDocument::fromJson(entry.url.mid(8).toUtf8()).object();
+    if (obj.value(QStringLiteral("type")).toString() != QLatin1String("event"))
+        return result;
+
+    result.insert(QStringLiteral("messageId"), entry.id);
+    result.insert(QStringLiteral("name"), obj.value(QStringLiteral("name")).toString());
+    result.insert(QStringLiteral("description"), obj.value(QStringLiteral("description")).toString());
+    result.insert(QStringLiteral("start"), obj.value(QStringLiteral("start")).toInteger(0));
+    result.insert(QStringLiteral("end"), obj.value(QStringLiteral("end")).toInteger(0));
+    result.insert(QStringLiteral("canceled"), obj.value(QStringLiteral("canceled")).toBool(false));
+    result.insert(QStringLiteral("location_name"), obj.value(QStringLiteral("location_name")).toString());
+    result.insert(QStringLiteral("location_address"), obj.value(QStringLiteral("location_address")).toString());
+    if (obj.contains(QStringLiteral("lat")) && obj.contains(QStringLiteral("lon"))) {
+        result.insert(QStringLiteral("lat"), obj.value(QStringLiteral("lat")).toDouble());
+        result.insert(QStringLiteral("lon"), obj.value(QStringLiteral("lon")).toDouble());
+    }
+    result.insert(QStringLiteral("join_link"), obj.value(QStringLiteral("join_link")).toString());
+    result.insert(QStringLiteral("is_call"), obj.value(QStringLiteral("is_call")).toBool(false));
+    const bool isInvite = obj.value(QStringLiteral("invite")).toBool(false);
+    result.insert(QStringLiteral("invite"), isInvite);
+    const bool canRespond = !isInvite
+        && !obj.value(QStringLiteral("canceled")).toBool(false)
+        && !obj.value(QStringLiteral("secret")).toString().isEmpty()
+        && !obj.value(QStringLiteral("creator")).toString().isEmpty();
+    result.insert(QStringLiteral("can_respond"), canRespond);
+
+    QVariantList goingList, maybeList, notGoingList;
+    QString myStatus;
+    QString organizerJid = normalizedJid(obj.value(QStringLiteral("creator")).toString());
+    if (m_waLidToPn.contains(organizerJid))
+        organizerJid = m_waLidToPn.value(organizerJid);
+    if (organizerJid.isEmpty())
+        organizerJid = entry.outgoing ? m_jid
+                     : (m_rooms.contains(entry.peer) && !entry.sender.isEmpty() ? entry.sender : entry.peer);
+
+    auto makePerson = [&](const QString &whoJid) {
+        const bool isMe = (whoJid == m_jid);
+        QString displayName = isMe ? tr("You") : senderDisplayName(whoJid);
+        if (displayName.isEmpty())
+            displayName = whoJid;
+        QString avatar;
+        if (m_avatars) {
+            const QString p = m_avatars->pathFor(whoJid);
+            if (!p.isEmpty())
+                avatar = fileUrl(p);
+        }
+        QVariantMap person;
+        person.insert(QStringLiteral("jid"), whoJid);
+        person.insert(QStringLiteral("name"), displayName);
+        person.insert(QStringLiteral("avatar"), avatar);
+        person.insert(QStringLiteral("organizer"), !organizerJid.isEmpty() && whoJid == organizerJid);
+        return person;
+    };
+
+    bool organizerSeen = false;
+    const QJsonObject responses = obj.value(QStringLiteral("responses")).toObject();
+    for (auto it = responses.constBegin(); it != responses.constEnd(); ++it) {
+        const QString status = it.value().toString();
+        QString whoJid = normalizedJid(it.key());
+        if (m_waLidToPn.contains(whoJid))
+            whoJid = m_waLidToPn.value(whoJid);
+        if (whoJid == m_jid)
+            myStatus = status;
+        if (!organizerJid.isEmpty() && whoJid == organizerJid)
+            organizerSeen = true;
+        const QVariantMap person = makePerson(whoJid);
+        if (status == QLatin1String("going"))
+            goingList.append(person);
+        else if (status == QLatin1String("maybe"))
+            maybeList.append(person);
+        else if (status == QLatin1String("not_going"))
+            notGoingList.append(person);
+    }
+    if (!organizerSeen && !organizerJid.isEmpty()) {
+        if (organizerJid == m_jid && myStatus.isEmpty())
+            myStatus = QStringLiteral("going");
+        goingList.prepend(makePerson(organizerJid));
+    }
+    result.insert(QStringLiteral("my_status"), myStatus);
+    QVariantList groups;
+    groups.append(QVariantMap{{QStringLiteral("status"), QStringLiteral("going")},
+                              {QStringLiteral("label"), tr("Going")},
+                              {QStringLiteral("people"), goingList}});
+    groups.append(QVariantMap{{QStringLiteral("status"), QStringLiteral("maybe")},
+                              {QStringLiteral("label"), tr("Maybe")},
+                              {QStringLiteral("people"), maybeList}});
+    groups.append(QVariantMap{{QStringLiteral("status"), QStringLiteral("not_going")},
+                              {QStringLiteral("label"), tr("Not going")},
+                              {QStringLiteral("people"), notGoingList}});
+    result.insert(QStringLiteral("groups"), groups);
+    result.insert(QStringLiteral("total_responses"),
+                  goingList.size() + maybeList.size() + notGoingList.size());
+    return result;
+}
+
+void Backend::addWhatsAppEventToCalendar(qint64 messageId) {
+    const HistoryEntry entry = m_history.byId(messageId);
+    if (entry.id == 0 || !entry.url.startsWith(QLatin1String("wa-card:")))
+        return;
+    const QJsonObject obj = QJsonDocument::fromJson(entry.url.mid(8).toUtf8()).object();
+    if (obj.value(QStringLiteral("type")).toString() != QLatin1String("event"))
+        return;
+
+    const QString name = obj.value(QStringLiteral("name")).toString(tr("Event"));
+    const QString desc = obj.value(QStringLiteral("description")).toString();
+    const qint64 startSec = obj.value(QStringLiteral("start")).toInteger(0);
+    if (startSec <= 0)
+        return;
+    const qint64 endSec = obj.value(QStringLiteral("end")).toInteger(0) > startSec
+        ? obj.value(QStringLiteral("end")).toInteger(0)
+        : startSec + 3600;
+    const QString locName = obj.value(QStringLiteral("location_name")).toString();
+    const QString locAddr = obj.value(QStringLiteral("location_address")).toString();
+    const QString location = (!locName.isEmpty() && !locAddr.isEmpty())
+        ? (locName + QStringLiteral(" - ") + locAddr)
+        : (!locName.isEmpty() ? locName : locAddr);
+    const QString link = obj.value(QStringLiteral("join_link")).toString();
+
+    auto esc = [](QString s) {
+        s.replace(QLatin1Char('\\'), QLatin1String("\\\\"));
+        s.replace(QLatin1Char(';'), QLatin1String("\\;"));
+        s.replace(QLatin1Char(','), QLatin1String("\\,"));
+        s.replace(QLatin1String("\r\n"), QLatin1String("\\n"));
+        s.replace(QLatin1Char('\n'), QLatin1String("\\n"));
+        return s;
+    };
+    const QString fmt = QStringLiteral("yyyyMMdd'T'HHmmss'Z'");
+    const QString dtStart = QDateTime::fromSecsSinceEpoch(startSec, QTimeZone::utc()).toString(fmt);
+    const QString dtEnd = QDateTime::fromSecsSinceEpoch(endSec, QTimeZone::utc()).toString(fmt);
+    const QString dtStamp = QDateTime::currentDateTimeUtc().toString(fmt);
+    const QString uid = (entry.xmppId.isEmpty() ? QString::number(entry.id) : entry.xmppId)
+        + QStringLiteral("@omajim");
+
+    QString ics;
+    ics += QStringLiteral("BEGIN:VCALENDAR\r\n");
+    ics += QStringLiteral("VERSION:2.0\r\n");
+    ics += QStringLiteral("PRODID:-//Omajim//WhatsApp Event//EN\r\n");
+    ics += QStringLiteral("BEGIN:VEVENT\r\n");
+    ics += QStringLiteral("UID:") + uid + QStringLiteral("\r\n");
+    ics += QStringLiteral("DTSTAMP:") + dtStamp + QStringLiteral("\r\n");
+    ics += QStringLiteral("DTSTART:") + dtStart + QStringLiteral("\r\n");
+    ics += QStringLiteral("DTEND:") + dtEnd + QStringLiteral("\r\n");
+    ics += QStringLiteral("SUMMARY:") + esc(name) + QStringLiteral("\r\n");
+    if (!desc.isEmpty())
+        ics += QStringLiteral("DESCRIPTION:") + esc(desc) + QStringLiteral("\r\n");
+    if (!location.isEmpty())
+        ics += QStringLiteral("LOCATION:") + esc(location) + QStringLiteral("\r\n");
+    if (!link.isEmpty())
+        ics += QStringLiteral("URL:") + link + QStringLiteral("\r\n");
+    ics += QStringLiteral("END:VEVENT\r\n");
+    ics += QStringLiteral("END:VCALENDAR\r\n");
+
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    const QString safeId = entry.xmppId.isEmpty() ? QString::number(entry.id) : entry.xmppId;
+    const QString filePath = QDir(dir).filePath(QStringLiteral("omajim-event-") + safeId + QStringLiteral(".ics"));
+    QFile f(filePath);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(ics.toUtf8());
+        f.close();
+        QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
+    }
 }

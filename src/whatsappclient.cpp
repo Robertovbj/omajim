@@ -277,6 +277,31 @@ void WhatsAppClient::fetchHistory(const QString &chat, const QString &anchorId, 
     sendCommand(cmd);
 }
 
+void WhatsAppClient::respondEvent(const QString &chat, const QString &eventId,
+                                  const QString &creator, const QString &secretB64,
+                                  const QString &status) {
+    sendCommand({{QStringLiteral("cmd"), QStringLiteral("respond_event")},
+                 {QStringLiteral("chat"), chat},
+                 {QStringLiteral("event_id"), eventId},
+                 {QStringLiteral("creator"), creator},
+                 {QStringLiteral("secret_b64"), secretB64},
+                 {QStringLiteral("status"), status}});
+}
+
+void WhatsAppClient::decryptEventResponse(const QString &chat, const QString &eventId,
+                                          const QString &creator, const QString &responder,
+                                          const QString &secretB64, const QString &encPayloadB64,
+                                          const QString &encIvB64) {
+    sendCommand({{QStringLiteral("cmd"), QStringLiteral("decrypt_event_response")},
+                 {QStringLiteral("chat"), chat},
+                 {QStringLiteral("event_id"), eventId},
+                 {QStringLiteral("creator"), creator},
+                 {QStringLiteral("responder"), responder},
+                 {QStringLiteral("secret_b64"), secretB64},
+                 {QStringLiteral("enc_payload_b64"), encPayloadB64},
+                 {QStringLiteral("enc_iv_b64"), encIvB64}});
+}
+
 void WhatsAppClient::sendCommand(const QVariantMap &cmd) {
 #ifdef OMAJIM_HAS_WHATSAPP
     if (!m_handle)
@@ -438,5 +463,28 @@ void WhatsAppClient::handleEventJson(const QByteArray &json) {
                        choices,
                        obj.value(QStringLiteral("ok")).toBool(),
                        obj.value(QStringLiteral("error")).toString());
+    } else if (ev == QLatin1String("event_response_raw")) {
+        emit eventResponseRawReceived(obj.value(QStringLiteral("chat")).toString(),
+                                      obj.value(QStringLiteral("event_id")).toString(),
+                                      obj.value(QStringLiteral("responder")).toString(),
+                                      obj.value(QStringLiteral("enc_payload_b64")).toString(),
+                                      obj.value(QStringLiteral("enc_iv_b64")).toString());
+    } else if (ev == QLatin1String("event_response_decrypted")) {
+        emit eventResponseDecrypted(obj.value(QStringLiteral("chat")).toString(),
+                                    obj.value(QStringLiteral("event_id")).toString(),
+                                    obj.value(QStringLiteral("responder")).toString(),
+                                    obj.value(QStringLiteral("status")).toString());
+    } else if (ev == QLatin1String("event_responded")) {
+        emit eventResponded(obj.value(QStringLiteral("chat")).toString(),
+                            obj.value(QStringLiteral("event_id")).toString(),
+                            obj.value(QStringLiteral("responder")).toString(),
+                            obj.value(QStringLiteral("status")).toString(),
+                            obj.value(QStringLiteral("ok")).toBool(),
+                            obj.value(QStringLiteral("error")).toString());
+    } else if (ev == QLatin1String("event_cover")) {
+        emit eventCoverReceived(obj.value(QStringLiteral("chat")).toString(),
+                                obj.value(QStringLiteral("event_id")).toString(),
+                                obj.value(QStringLiteral("thumbnail_b64")).toString(),
+                                obj.value(QStringLiteral("media_json")).toString());
     }
 }

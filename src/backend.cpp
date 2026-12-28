@@ -3941,6 +3941,49 @@ void Backend::ensurePreview(const HistoryEntry &entry) {
             requestWhatsAppCardRecovery(entry);
             return;
         }
+        if (type == QLatin1String("event")) {
+            if (obj.value(QStringLiteral("secret")).toString().isEmpty())
+                requestWhatsAppCardRecovery(entry);
+            const QString coverMedia = obj.value(QStringLiteral("cover_media")).toString();
+            if (!coverMedia.isEmpty()) {
+                const QString hash = QString::fromLatin1(
+                    QCryptographicHash::hash(coverMedia.toUtf8(), QCryptographicHash::Sha1).toHex());
+                const QString path = QDir(m_dataDirectory).filePath(
+                    "accounts/" + m_jid + "/previews/evcover_" + hash + ".jpg");
+                if (QFileInfo::exists(path)) {
+                    showPreview(entry.id, path);
+                    return;
+                }
+                const QString fetchKey = QStringLiteral("evcover:") + entry.xmppId;
+                if (m_wa && m_waState == QLatin1String("connected")
+                    && !entry.xmppId.isEmpty()
+                    && !m_waPreviewFetching.contains(fetchKey)) {
+                    const QString rawTmp = QDir(m_dataDirectory).filePath(
+                        "accounts/" + m_jid + "/previews/evcover_raw_" + hash + ".bin");
+                    m_waPreviewFetching.insert(fetchKey, entry.id);
+                    m_wa->fetchPreview(fetchKey, entry.peer, coverMedia, rawTmp);
+                }
+            }
+            const QString thumbB64 = obj.value(QStringLiteral("thumbnail")).toString();
+            if (!thumbB64.isEmpty()) {
+                const QString hash = QString::fromLatin1(
+                    QCryptographicHash::hash(thumbB64.toLatin1(), QCryptographicHash::Sha1).toHex());
+                const QString path = QDir(m_dataDirectory).filePath(
+                    "accounts/" + m_jid + "/previews/card_" + hash + ".jpg");
+                if (QFileInfo::exists(path)) {
+                    showPreview(entry.id, path);
+                    return;
+                }
+                if (QDir().mkpath(QFileInfo(path).absolutePath())) {
+                    QImage img;
+                    if (img.loadFromData(QByteArray::fromBase64(thumbB64.toLatin1()))
+                        && img.save(path, "JPEG", 88)) {
+                        showPreview(entry.id, path);
+                    }
+                }
+            }
+            return;
+        }
         if (type == QLatin1String("location") || type == QLatin1String("live_location")) {
             const QString thumbB64 = obj.value(QStringLiteral("thumbnail")).toString();
             if (!thumbB64.isEmpty()) {
@@ -3965,7 +4008,9 @@ void Backend::ensurePreview(const HistoryEntry &entry) {
     }
     if (entry.kind == QLatin1String("text") && entry.url.isEmpty() && isWhatsApp()) {
         const QString trimmed = entry.body.trimmed();
-        if (trimmed.startsWith(QStringLiteral("📊 ")) || trimmed.startsWith(QStringLiteral("📍 ")))
+        if (trimmed.startsWith(QStringLiteral("📊 "))
+            || trimmed.startsWith(QStringLiteral("📍 "))
+            || trimmed.startsWith(QStringLiteral("📅 ")))
             requestWhatsAppCardRecovery(entry);
         return;
     }
@@ -4277,6 +4322,25 @@ static QString entrySummary(const HistoryEntry &entry) {
             if (media == QLatin1String("audio"))
                 return Backend::tr("View once audio");
             return Backend::tr("View once message");
+        }
+        if (type == QLatin1String("live_location_phone"))
+            return Backend::tr("Live location");
+        if (type == QLatin1String("phone_only"))
+            return Backend::tr("This message can only be seen on your phone.");
+        if (type == QLatin1String("waiting"))
+            return Backend::tr("Waiting for this message");
+        if (type == QLatin1String("unsupported"))
+            return Backend::tr("Unsupported message");
+        if (type == QLatin1String("event")) {
+            const QString name = obj.value(QStringLiteral("name")).toString();
+            return name.isEmpty() ? Backend::tr("Event") : Backend::tr("Event: %1").arg(name);
+        }
+        if (type == QLatin1String("pix")) {
+            const QString title = obj.value(QStringLiteral("title")).toString();
+            const QString amt = obj.value(QStringLiteral("amount")).toString();
+            if (!amt.isEmpty())
+                return QStringLiteral("%1: %2").arg(title.isEmpty() ? Backend::tr("Pix") : title, amt);
+            return title.isEmpty() ? Backend::tr("Pix") : title;
         }
     }
     if (entry.smileys.size() == 1 && trimmed == entry.smileys.cbegin().key())
