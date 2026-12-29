@@ -2548,6 +2548,15 @@ Rectangle {
             panY = 0
         }
 
+        // From the bar and from the right-click menu on the picture.
+        function saveCurrent() {
+            const parts = current.localPath.split("/")
+            const suggested = parts.length > 0 && parts[parts.length - 1] !== ""
+                ? parts[parts.length - 1]
+                : (current.isVideo ? "video.mp4" : "image.jpg")
+            backend.saveFileAs(current.localPath, suggested)
+        }
+
         function refreshItems(keepMessageId) {
             const list = backend.chatMediaItems()
             items = list
@@ -2704,13 +2713,7 @@ Rectangle {
                             visible: mediaViewer.current && mediaViewer.current.localPath !== ""
                             iconName: "save"
                             description: qsTr("Save as…")
-                            onClicked: {
-                                const parts = mediaViewer.current.localPath.split("/")
-                                const suggested = parts.length > 0 && parts[parts.length - 1] !== ""
-                                    ? parts[parts.length - 1]
-                                    : (mediaViewer.current.isVideo ? "video.mp4" : "image.jpg")
-                                backend.saveFileAs(mediaViewer.current.localPath, suggested)
-                            }
+                            onClicked: mediaViewer.saveCurrent()
                         }
                         IconButton {
                             visible: mediaViewer.current !== null && !mediaViewer.singleMode
@@ -2835,6 +2838,42 @@ Rectangle {
                         asynchronous: true
                         smooth: true
                         mipmap: true
+
+                        // A right click on the picture itself (not the margins
+                        // the fit leaves) offers what the bar does, and an app
+                        // to open it with. Only once it's on disk.
+                        TapHandler {
+                            acceptedButtons: Qt.RightButton
+                            enabled: mediaViewer.current !== null && mediaViewer.current.localPath !== ""
+                            onTapped: eventPoint => {
+                                const left = (stageImage.width - stageImage.paintedWidth) / 2
+                                const top = (stageImage.height - stageImage.paintedHeight) / 2
+                                const at = eventPoint.position
+                                if (at.x < left || at.x > left + stageImage.paintedWidth
+                                        || at.y < top || at.y > top + stageImage.paintedHeight)
+                                    return
+                                imageMenu.popup()
+                            }
+                        }
+                    }
+
+                    AppMenu {
+                        id: imageMenu
+                        readonly property bool isImage: mediaViewer.current !== null && !mediaViewer.current.isVideo
+                        AppMenuItem {
+                            visible: imageMenu.isImage
+                            height: visible ? implicitHeight : 0
+                            text: qsTr("Copy image")
+                            onTriggered: backend.copyImage(mediaViewer.current.localPath)
+                        }
+                        AppMenuItem {
+                            text: qsTr("Save as…")
+                            onTriggered: mediaViewer.saveCurrent()
+                        }
+                        AppMenuItem {
+                            text: backend.canChooseApp() ? qsTr("Open with…") : qsTr("Open externally")
+                            onTriggered: backend.openFileWith(mediaViewer.current.localPath)
+                        }
                     }
 
                     // Download button when viewing a not-yet-downloaded photo or video.
