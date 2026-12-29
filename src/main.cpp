@@ -202,7 +202,7 @@ int main(int argc, char *argv[]) {
     // ID (avoiding xdg-desktop-portal's "Connection already associated with an
     // application ID" warning when setDesktopFileName runs after init).
     QCoreApplication::setApplicationName("omajim");
-    QCoreApplication::setApplicationVersion("1.2.0");
+    QCoreApplication::setApplicationVersion("1.2.1");
     QGuiApplication::setDesktopFileName("omajim");
 
     // Omajim draws every control in the Omarchy theme's colors itself; the
