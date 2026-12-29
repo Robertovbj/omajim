@@ -59,6 +59,7 @@ void Accounts::start(const QStringList &gajimSettings, const QStringList &gajimH
 
 Backend *Accounts::create(const QString &jid) {
     auto *backend = new Backend(m_configDirectory, m_dataDirectory, m_filePicker, m_secrets, m_notifier, this);
+    backend->setWindowActive(false);
     backend->setAccount(jid);
     auto changed = [this] { emit listChanged(); };
     connect(backend, &Backend::signedInChanged, this, changed);
@@ -77,6 +78,15 @@ Backend *Accounts::create(const QString &jid) {
         setCurrent(backend);
         emit raiseRequested();
     });
+    // Opening the window on a new message only applies when the window itself
+    // is not active; while the user is actively using another account, don't
+    // yank them away from it.
+    connect(backend, &Backend::openOnMessageRequested, this, [this, backend] {
+        if (!m_windowActive) {
+            setCurrent(backend);
+            emit raiseRequested();
+        }
+    });
     connect(backend, &Backend::messageAlerted, this, &Accounts::messageAlerted);
     return backend;
 }
@@ -91,11 +101,23 @@ Backend *Accounts::find(const QString &jid) const {
 void Accounts::setCurrent(Backend *backend) {
     if (!backend || backend == m_current)
         return;
+    if (m_current)
+        m_current->setWindowActive(false);
     m_current = backend;
+    m_current->setWindowActive(m_windowActive);
     if (!backend->jid().isEmpty() && backend != m_adding)
         m_settings.setValue("account/jid", backend->jid());
     emit currentChanged();
     emit listChanged();
+}
+
+void Accounts::setWindowActive(bool active) {
+    if (active == m_windowActive)
+        return;
+    m_windowActive = active;
+    if (m_current)
+        m_current->setWindowActive(active);
+    emit windowActiveChanged();
 }
 
 QVariantList Accounts::list() const {

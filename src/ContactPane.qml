@@ -42,6 +42,16 @@ Rectangle {
     }
     color: ui.glassPanel
 
+    // The sidebar's search field belongs to the window while the filter belongs
+    // to each account's ContactModel, so switching accounts keeps them in sync.
+    Connections {
+        target: accounts
+        function onCurrentChanged() {
+            pane.clearPickedContact()
+            search.syncFromModel()
+        }
+    }
+
     // The roster's groups folded away, kept in omajim.conf across starts.
     Settings {
         id: groupState
@@ -110,6 +120,7 @@ Rectangle {
             return
         if (collapsed) {
             search.text = ""
+            backend.contacts.filter = ""
             browsedBefore = backend.showAllContacts
             backend.showAllContacts = false
         }
@@ -435,7 +446,19 @@ Rectangle {
                     rightPadding: displayText !== "" ? 34 : 12
                     placeholderText: qsTr("Search contacts")
                     inputMethodHints: Qt.platform.os === "android" ? Qt.ImhNoPredictiveText : Qt.ImhNone
+                    property bool syncingFilter: false
+                    function syncFromModel() {
+                        filterDelay.stop()
+                        syncingFilter = true
+                        if (preeditText !== "")
+                            Qt.inputMethod.reset()
+                        const current = accounts.current
+                        text = current ? current.contacts.filter : ""
+                        syncingFilter = false
+                    }
                     function scheduleFilter() {
+                        if (syncingFilter)
+                            return
                         const value = text + preeditText
                         if (Qt.platform.os !== "android" || value.trim() === "") {
                             filterDelay.stop()
@@ -444,6 +467,7 @@ Rectangle {
                             filterDelay.restart()
                         }
                     }
+                    Component.onCompleted: syncFromModel()
                     Timer {
                         id: filterDelay
                         interval: 30

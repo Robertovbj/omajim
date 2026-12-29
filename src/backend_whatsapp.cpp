@@ -403,7 +403,8 @@ void Backend::handleWhatsAppChat(const QString &jid, const QString &name, bool i
         m_history.setChatOpen(bare, false);
         m_contacts.setOpen(bare, false);
     }
-    if (unread > 0 && last.id != 0 && !last.outgoing && lastActivity > 0 && bare != m_currentChat) {
+    if (unread > 0 && last.id != 0 && !last.outgoing && lastActivity > 0
+        && (bare != m_currentChat || !m_windowActive)) {
         m_contacts.setUnread(bare, unread);
         m_history.setUnread(bare, unread);
     }

@@ -123,11 +123,12 @@ ApplicationWindow {
         backend.openChat(contacts.jidAt(next))
     }
 
-    onActiveChanged: backend.windowActive = active && Qt.application.state === Qt.ApplicationActive
+    onActiveChanged: accounts.windowActive = active && Qt.application.state === Qt.ApplicationActive
+    Component.onCompleted: accounts.windowActive = active && Qt.application.state === Qt.ApplicationActive
     Connections {
         target: Qt.application
         function onStateChanged() {
-            backend.windowActive = win.active && Qt.application.state === Qt.ApplicationActive
+            accounts.windowActive = win.active && Qt.application.state === Qt.ApplicationActive
         }
     }
 

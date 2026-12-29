@@ -28,6 +28,7 @@
 
 #include <QBuffer>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickTextDocument>
@@ -3271,6 +3272,170 @@ Window {
             QCOMPARE(afterRead.contacts()->totalUnread(), 0);
             QCOMPARE(afterRead.contacts()->contact("bob@example.org").unread, 0);
         }
+    }
+
+    void backgroundAccountAlertsAndDefersReadUntilSelected() {
+        QTemporaryDir dir;
+        FakeSecretStore secrets;
+        secrets.passwords.insert("alice@example.org", "secret");
+        secrets.passwords.insert("carol@example.org", "other");
+        {
+            QSettings settings(dir.filePath("config/omajim.conf"), QSettings::IniFormat);
+            settings.setValue("accounts/list", QStringList{"alice@example.org", "carol@example.org"});
+            settings.setValue("account/jid", "alice@example.org");
+            settings.setValue("hosts/alice@example.org", "127.0.0.1:1");
+            settings.setValue("hosts/carol@example.org", "127.0.0.1:2");
+            settings.setValue("account/status", "offline");
+        }
+
+        Accounts accounts(dir.filePath("config"), dir.filePath("data"), nullptr, &secrets);
+        accounts.start();
+        QCOMPARE(accounts.backends().size(), 2);
+        Backend *alice = accounts.backends().at(0);
+        Backend *carol = accounts.backends().at(1);
+
+        // Only the account on screen should be marked windowActive.
+        QVERIFY(alice->windowActive());
+        QVERIFY(!carol->windowActive());
+
+        // Open a conversation on Alice, then switch to Carol.
+        alice->openChat("bob@example.org");
+        QCOMPARE(alice->currentChat(), QString("bob@example.org"));
+        accounts.select("carol@example.org");
+        QVERIFY(!alice->windowActive());
+        QVERIFY(carol->windowActive());
+
+        // While Carol is on screen, a message to Alice's selected chat must count
+        // as unread, alert, and NOT steal focus even with openOnMessage enabled.
+        alice->setOpenOnMessage(true);
+        QSignalSpy alerts(&accounts, &Accounts::messageAlerted);
+        QSignalSpy raises(&accounts, &Accounts::raiseRequested);
+        QXmppMessage incoming("bob@example.org/phone", "alice@example.org", "oi alice");
+        incoming.setType(QXmppMessage::Chat);
+        incoming.setId("bg-1");
+        incoming.setMarkable(true);
+        emit alice->client()->messageReceived(incoming);
+
+        QCOMPARE(alice->contacts()->contact("bob@example.org").unread, 1);
+        QCOMPARE(accounts.totalUnread(), 1);
+        QCOMPARE(alerts.count(), 1);
+        QCOMPARE(raises.count(), 0);
+        QCOMPARE(accounts.current(), carol);
+
+        // Switching back to Alice while the window is active marks the open chat read.
+        accounts.select("alice@example.org");
+        QVERIFY(alice->windowActive());
+        QVERIFY(!carol->windowActive());
+        QCOMPARE(alice->contacts()->contact("bob@example.org").unread, 0);
+        QCOMPARE(accounts.totalUnread(), 0);
+
+        // The reverse direction: Carol has a selected chat, user switches to Alice,
+        // and when the window itself is unfocused, openOnMessage DOES raise and switch.
+        accounts.select("carol@example.org");
+        carol->openChat("dave@example.org");
+        accounts.select("alice@example.org");
+        QVERIFY(alice->windowActive());
+        QVERIFY(!carol->windowActive());
+
+        accounts.setWindowActive(false);
+        QVERIFY(!alice->windowActive());
+        QVERIFY(!carol->windowActive());
+
+        QXmppMessage forCarol("dave@example.org/pc", "carol@example.org", "oi carol");
+        forCarol.setType(QXmppMessage::Chat);
+        forCarol.setId("bg-2");
+        emit carol->client()->messageReceived(forCarol);
+
+        QCOMPARE(carol->contacts()->contact("dave@example.org").unread, 1);
+        QCOMPARE(alerts.count(), 2);
+        QCOMPARE(raises.count(), 1);
+        QCOMPARE(accounts.current(), carol);
+        // Window is still inactive, so unread stays until the window actually activates.
+        QVERIFY(!carol->windowActive());
+        QCOMPARE(carol->contacts()->contact("dave@example.org").unread, 1);
+
+        accounts.setWindowActive(true);
+        QVERIFY(carol->windowActive());
+        QVERIFY(!alice->windowActive());
+        QCOMPARE(carol->contacts()->contact("dave@example.org").unread, 0);
+    }
+
+    void contactSearchFilterStaysSyncedAcrossAccounts() {
+        QTemporaryDir dir;
+        FakeSecretStore secrets;
+        secrets.passwords.insert("alice@example.org", "secret");
+        secrets.passwords.insert("carol@example.org", "other");
+        {
+            QSettings settings(dir.filePath("config/omajim.conf"), QSettings::IniFormat);
+            settings.setValue("accounts/list", QStringList{"alice@example.org", "carol@example.org"});
+            settings.setValue("account/jid", "alice@example.org");
+            settings.setValue("hosts/alice@example.org", "127.0.0.1:1");
+            settings.setValue("hosts/carol@example.org", "127.0.0.1:2");
+            settings.setValue("account/status", "offline");
+        }
+
+        Accounts accounts(dir.filePath("config"), dir.filePath("data"), nullptr, &secrets);
+        accounts.start();
+        Backend *alice = accounts.backends().at(0);
+        Backend *carol = accounts.backends().at(1);
+        alice->contacts()->upsert("joao@example.org", "João");
+        alice->contacts()->upsert("maria@example.org", "Maria");
+        carol->contacts()->upsert("pedro@example.org", "Pedro");
+        carol->contacts()->upsert("paula@example.org", "Paula");
+
+        Theme theme({}, nullptr, {}, dir.filePath("config/omajim.conf"));
+        Translator translator;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("accounts", &accounts);
+        engine.rootContext()->setContextProperty("backend", accounts.current());
+        QObject::connect(&accounts, &Accounts::currentChanged, &engine,
+                         [&] { engine.rootContext()->setContextProperty("backend", accounts.current()); });
+
+        const QString srcDir = QFINDTESTDATA("../src");
+        QVERIFY(!srcDir.isEmpty());
+        QQmlComponent component(&engine);
+        component.setData(R"(
+import QtQuick
+Item {
+    id: win
+    width: 400; height: 600
+    readonly property bool compact: false
+    readonly property string ownPresence: "offline"
+    function presenceLabel(p) { return p }
+    ContactPane { id: pane; anchors.fill: parent }
+}
+)", QUrl::fromLocalFile(srcDir + QStringLiteral("/TestHost.qml")));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        QObject *searchField = root->findChild<QObject *>(QStringLiteral("searchField"));
+        QVERIFY(searchField);
+
+        // Filter contacts on Alice.
+        searchField->setProperty("text", QStringLiteral("joao"));
+        QCOMPARE(alice->contacts()->filter(), QStringLiteral("joao"));
+        QCOMPARE(alice->contacts()->rowCount(), 1);
+
+        // Switching to Carol must show Carol's own (empty) filter without leaking Alice's.
+        accounts.select("carol@example.org");
+        QCOMPARE(searchField->property("text").toString(), QString());
+        QCOMPARE(carol->contacts()->filter(), QString());
+
+        // Filtering and clearing on Carol must not desync Alice.
+        searchField->setProperty("text", QStringLiteral("pedro"));
+        QCOMPARE(carol->contacts()->filter(), QStringLiteral("pedro"));
+        QCOMPARE(carol->contacts()->rowCount(), 1);
+        searchField->setProperty("text", QString());
+        QCOMPARE(carol->contacts()->filter(), QString());
+
+        // Switching back to Alice restores Alice's active filter in the search field so
+        // the input and filtered list always match, and clearing it unfilters Alice.
+        accounts.select("alice@example.org");
+        QCOMPARE(searchField->property("text").toString(), QStringLiteral("joao"));
+        QCOMPARE(alice->contacts()->filter(), QStringLiteral("joao"));
+        searchField->setProperty("text", QString());
+        QCOMPARE(alice->contacts()->filter(), QString());
     }
 
 private:

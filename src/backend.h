@@ -470,6 +470,8 @@ signals:
     void ownNicknameChanged();
     // A notification was clicked; the window should come forward.
     void raiseRequested();
+    // openOnMessage is enabled and a new message arrived while this account wasn't active.
+    void openOnMessageRequested();
     // An incoming message worth alerting on (not Busy, not group-chat noise).
     void messageAlerted(bool playSound);
     void roomServiceChanged();

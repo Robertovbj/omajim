@@ -1976,7 +1976,7 @@ qint64 Backend::addEntry(HistoryEntry &entry, Delivery delivery) {
                         notify(entry.peer, tr("%1 in %2").arg(entry.sender, name), body);
                 }
                 if (openOnMessage() && !m_windowActive)
-                    emit raiseRequested();
+                    emit openOnMessageRequested();
                 emit messageAlerted(soundOnMessage());
             }
         }

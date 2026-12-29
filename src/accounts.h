@@ -23,6 +23,7 @@ class Accounts : public QObject {
     Q_PROPERTY(QVariantList list READ list NOTIFY listChanged)
     Q_PROPERTY(bool adding READ adding NOTIFY addingChanged)
     Q_PROPERTY(int totalUnread READ totalUnread NOTIFY listChanged)
+    Q_PROPERTY(bool windowActive READ windowActive WRITE setWindowActive NOTIFY windowActiveChanged)
 
 public:
     Accounts(const QString &configDirectory, const QString &dataDirectory, FilePicker *filePicker,
@@ -38,6 +39,8 @@ public:
     // Adding another account, with one to go back to.
     bool adding() const { return m_adding && m_beforeAdding; }
     int totalUnread() const;
+    bool windowActive() const { return m_windowActive; }
+    void setWindowActive(bool active);
 
     Q_INVOKABLE void select(const QString &jid);
     // Ctrl+1, Ctrl+2…: the account in that place.
@@ -59,6 +62,7 @@ signals:
     void currentChanged();
     void listChanged();
     void addingChanged();
+    void windowActiveChanged();
     void raiseRequested();
     void messageAlerted(bool playSound);
     // The automatic away times changed, on whichever account.
@@ -80,4 +84,5 @@ private:
     Backend *m_current = nullptr;
     Backend *m_adding = nullptr;  // signing in, not kept yet
     Backend *m_beforeAdding = nullptr;
+    bool m_windowActive = true;
 };
