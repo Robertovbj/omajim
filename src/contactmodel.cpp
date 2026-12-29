@@ -354,6 +354,17 @@ static int fuzzyScorePreFolded(const QString &n, const QString &h) {
     return score;
 }
 
+// In WhatsApp mode a name starting with "~" is one the person chose for
+// themselves (a push name), not one saved in the phone's address book;
+// those come after the saved ones, as in WhatsApp itself. A local alias
+// counts as saved, and so does a group.
+static bool isSavedWhatsAppContact(const Contact &contact) {
+    if (contact.isRoom || !contact.alias.isEmpty())
+        return true;
+    const QString name = contact.name.trimmed();
+    return !name.isEmpty() && !name.startsWith(QLatin1Char('~'));
+}
+
 static void ensureFolded(const Contact &contact) {
     if (contact.foldedValid)
         return;
@@ -411,6 +422,10 @@ QStringList ContactModel::ordered(const QString &filter, bool browsing) const {
         bool online = false;
         bool named = false;
         int score = 0;
+        // Saved in the phone (WhatsApp mode); always true otherwise.
+        bool saved = true;
+        // The search appears as typed in a name, the address or a group.
+        bool direct = false;
     };
     QList<Entry> entries;
     entries.reserve(m_contacts.size());
@@ -441,7 +456,8 @@ QStringList ContactModel::ordered(const QString &filter, bool browsing) const {
                         break;
                     }
                 }
-                entries.push_back({contact.jid, sortName, {}, contact.lastActivity, false, hasLetter, 0});
+                entries.push_back({contact.jid, sortName, {}, contact.lastActivity, false, hasLetter, 0,
+                                   isSavedWhatsAppContact(contact)});
                 continue;
             }
             const bool hiddenOffline = !m_showOffline && !contact.isRoom && contact.presence == "offline";
@@ -462,11 +478,16 @@ QStringList ContactModel::ordered(const QString &filter, bool browsing) const {
                              fuzzyScorePreFolded(foldedNeedle, contact.foldedJid));
         if (!contact.alias.isEmpty())
             score = std::max(score, fuzzyScorePreFolded(foldedNeedle, contact.foldedRoster));
+        bool direct = contact.foldedShown.contains(foldedNeedle) || contact.foldedJid.contains(foldedNeedle)
+                      || (!contact.alias.isEmpty() && contact.foldedRoster.contains(foldedNeedle));
         // A group's name lists its people, a little after direct matches.
-        for (const QString &group : contact.foldedGroups)
+        for (const QString &group : contact.foldedGroups) {
             score = std::max(score, fuzzyScorePreFolded(foldedNeedle, group) - 5);
+            direct = direct || group.contains(foldedNeedle);
+        }
         if (score >= 0)
-            entries.push_back({contact.jid, sortName, {}, contact.lastActivity, contact.presence != "offline", false, score});
+            entries.push_back({contact.jid, sortName, {}, contact.lastActivity, contact.presence != "offline", false, score,
+                               !m_whatsAppMode || isSavedWhatsAppContact(contact), direct});
     }
 
 #ifdef Q_OS_ANDROID
@@ -487,10 +508,13 @@ QStringList ContactModel::ordered(const QString &filter, bool browsing) const {
     if (needle.isEmpty() && browsing) {
         // The whole roster in sections: rooms, the groups in order, then
         // people without one; within each, who's around first.
-        // In WhatsApp mode, named contacts come first (A–Z), then unnamed numbers.
+        // In WhatsApp mode, saved contacts come first (A–Z), then the "~"
+        // names, then unnamed numbers.
         std::sort(entries.begin(), entries.end(), [&](const Entry &a, const Entry &b) {
             if (m_whatsAppMode && a.named != b.named)
                 return a.named;
+            if (m_whatsAppMode && a.saved != b.saved)
+                return a.saved;
             const int bySection = cmpText(a.section, b.section);
             if (bySection != 0)
                 return bySection < 0;
@@ -506,7 +530,13 @@ QStringList ContactModel::ordered(const QString &filter, bool browsing) const {
             return cmpText(a.name, b.name) < 0;
         });
     } else {
+        // A name typed as it appears beats letters scattered through one;
+        // within each kind, saved contacts first.
         std::sort(entries.begin(), entries.end(), [&](const Entry &a, const Entry &b) {
+            if (a.direct != b.direct)
+                return a.direct;
+            if (a.saved != b.saved)
+                return a.saved;
             // The closest match first; among equals, people who are around.
             if (a.score != b.score)
                 return a.score > b.score;
