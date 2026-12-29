@@ -19,6 +19,7 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
+#include <QDBusUnixFileDescriptor>
 #endif
 #include <QImage>
 #include <QMimeData>
@@ -4951,6 +4952,53 @@ void Backend::openFolder(const QString &path) {
             QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
         watcher->deleteLater();
     });
+#endif
+}
+
+bool Backend::canChooseApp() const {
+#if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID))
+    return true;
+#else
+    return false;
+#endif
+}
+
+void Backend::openFileWith(const QString &path) {
+    if (!QFileInfo::exists(path)) {
+        setError(tr("%1 isn't there anymore.").arg(path));
+        return;
+    }
+#ifdef Q_OS_WIN
+    // The shell's own "Open with" dialog. OpenAs_RunDLL reads the rest of
+    // the command line as the path, so it goes unquoted.
+    QProcess process;
+    process.setProgram(QStringLiteral("rundll32.exe"));
+    process.setNativeArguments(QStringLiteral("shell32.dll,OpenAs_RunDLL ") + QDir::toNativeSeparators(path));
+    if (!process.startDetached())
+        openFile(path);
+#elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    // The portal's OpenFile with ask set shows the app chooser; it takes the
+    // file as a descriptor, which the message keeps a copy of.
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        openFile(path);
+        return;
+    }
+    QDBusMessage call = QDBusMessage::createMethodCall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                                       "org.freedesktop.portal.OpenURI", "OpenFile");
+    call << QString() << QVariant::fromValue(QDBusUnixFileDescriptor(file.handle()))
+         << QVariantMap{{"ask", true}};
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(call, 5000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, path](QDBusPendingCallWatcher *watcher) {
+        // Without a portal, the default app at least.
+        if (watcher->isError()) {
+            trace("portal: OpenFile failed: " + watcher->error().message());
+            openFile(path);
+        }
+        watcher->deleteLater();
+    });
+#else
+    openFile(path);
 #endif
 }
 

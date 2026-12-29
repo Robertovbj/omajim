@@ -109,7 +109,9 @@ janela: seus contatos à esquerda e a conversa à direita.
   substituído. Como no Gajim, cada arquivo mostra o ícone do tipo, o nome e
   o tamanho, com botões para abrir a pasta, salvar como (pelo diálogo do
   sistema) ou baixar; imagens aparecem inteiras, com essas ações sobre a
-  imagem.
+  imagem. Aberta em tela cheia, o clique direito sobre a imagem oferece
+  copiar, salvar como e "Abrir com…", que pergunta o aplicativo (o seletor
+  do sistema no Linux e no Windows).
 - Para os contatos, o cliente se apresenta como Omajim (versão e
   capabilities, XEP-0092/0115).
 - A senha fica no chaveiro da sessão (Secret Service, via `secret-tool`),

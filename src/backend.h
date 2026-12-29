@@ -354,6 +354,11 @@ public:
     Q_INVOKABLE void openFile(const QString &path);
     // The file manager at a file's folder, with the file picked out.
     Q_INVOKABLE void openFolder(const QString &path);
+    // The system's "Open with" chooser for a file: the desktop portal's on
+    // Linux, the shell's on Windows. Elsewhere, the default app.
+    Q_INVOKABLE void openFileWith(const QString &path);
+    // Whether openFileWith asks which app, rather than opening the default.
+    Q_INVOKABLE bool canChooseApp() const;
     // A copy of a file wherever the user picks, from the save dialog.
     Q_INVOKABLE void saveFileAs(const QString &path, const QString &suggestedName);
     // A message as rich text with clickable links, and opening one of them.
