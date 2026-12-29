@@ -1,8 +1,9 @@
 name: Release
 
 # Disparado à mão: um release é entrega, não algo para sair a cada push.
-# Gera o AppImage, os pacotes do Windows e o DMG do macOS Intel em paralelo.
-# Publica os arquivos e o SHA256SUMS quando os três builds passarem.
+# Gera o AppImage, os pacotes do Windows, o APK do Android e o DMG do macOS Intel em paralelo.
+# Publica os arquivos e o SHA256SUMS quando Linux, Windows e Android passarem
+# (o macOS entra na release se o build passar, mas não é obrigatório).
 on:
   workflow_dispatch:
     inputs:
@@ -38,6 +39,9 @@ jobs:
 
   publicar:
     needs: [linux, windows, macos, android]
+    # macOS Intel não é obrigatório porque o GitHub pode não alocar runner;
+    # se passar, o DMG entra na release junto com os demais.
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' }}
     runs-on: ubuntu-24.04
 
     steps:
