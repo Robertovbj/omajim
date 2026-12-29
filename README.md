@@ -14,7 +14,10 @@ janela: seus contatos à esquerda e a conversa à direita.
   com o trecho da última mensagem, como no Gajim. A busca (Ctrl+K ou
   Ctrl+T) passa por todos os contatos e salas, de forma aproximada ("jcp"
   acha "Jean Carlos Pereira", sem ligar para acentos), e Enter com um endereço completo começa
-  uma conversa nova. Ctrl+W fecha a conversa; o histórico fica, e uma
+  uma conversa nova. O que tem o texto digitado do jeito que está vem antes
+  do que só tem as letras espalhadas; no WhatsApp, em cada um, os contatos
+  salvos na agenda vêm antes dos nomes com "~" (de quem não está salvo),
+  também na aba Contatos. Ctrl+W fecha a conversa; o histórico fica, e uma
   mensagem nova a abre de novo.
 - Apelido local (clique direito → "Definir apelido…"): um nome só neste
   computador, que aparece em todo lugar no lugar do nome do servidor, sem

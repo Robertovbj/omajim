@@ -2483,6 +2483,35 @@ private slots:
         QCOMPARE(model.jidAt(0), QString("adam@example.org"));
     }
 
+    void searchPutsSavedWhatsAppContactsFirst() {
+        ContactModel model;
+        model.setWhatsAppMode(true);
+        // "~" marks a name the person chose, not one saved in the phone.
+        model.upsert("5511960266647@s.whatsapp.net", "~Henrique");
+        model.upsert("554488096437@s.whatsapp.net", "~Henrique Dias");
+        model.upsert("5519991964951@s.whatsapp.net", "Henrique Arroyo");
+        model.upsert("5519983622854@s.whatsapp.net", "Higor Henrique");
+        model.upsert("553597250554@s.whatsapp.net", "~Luis Henrique");
+
+        // Saved contacts first, even when an unsaved one matches as well.
+        model.setFilter("henrique");
+        QCOMPARE(model.rowCount(), 5);
+        QCOMPARE(model.jidAt(0), QString("5519991964951@s.whatsapp.net"));
+        QCOMPARE(model.jidAt(1), QString("5519983622854@s.whatsapp.net"));
+        QVERIFY(model.data(model.index(2), ContactModel::NameRole).toString().startsWith("~"));
+
+        // A name typed as it is still beats letters scattered in a saved one.
+        model.upsert("5511900000001@s.whatsapp.net", "Hugo Ernesto Nunes");
+        model.setFilter("hen");
+        QCOMPARE(model.jidAt(model.rowCount() - 1), QString("5511900000001@s.whatsapp.net"));
+
+        // The Contacts tab too: saved ones before the "~" names.
+        model.setFilter({});
+        model.setBrowsing(true);
+        QCOMPARE(model.jidAt(0), QString("5519991964951@s.whatsapp.net"));
+        QVERIFY(model.data(model.index(model.rowCount() - 1), ContactModel::NameRole).toString().startsWith("~"));
+    }
+
     void openConversationsListNewestFirst() {
         ContactModel model;
         model.upsert("zoe@example.org", "Zoe");
